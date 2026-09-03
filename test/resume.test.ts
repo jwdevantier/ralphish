@@ -1,5 +1,7 @@
 /**
- * Integration test for /ralphish resume, loop naming, and the footer status.
+ * Integration test for /ralphish resume, loop naming, the footer status,
+ * and the event-based snapshot chain (compaction chapter marks, emergency
+ * ordering, event-tagged commit messages).
  * Runs the real ralphish.ts factory against a mock ExtensionAPI and a
  * fixture .ralphish/ tree in a temp dir.
  *
@@ -64,6 +66,7 @@ async function main() {
 	await fs.utimes(plan2222, old, old);
 
 	// --- mock ExtensionAPI ------------------------------------------------------
+	const execCalls: string[][] = [];
 	const notifications: Array<{ message: string; type: string }> = [];
 	const statuses: Array<{ key: string; text: string | undefined }> = [];
 	const sentMessages: string[] = [];
@@ -99,12 +102,22 @@ async function main() {
 		sendUserMessage: async (text: string) => {
 			sentMessages.push(text);
 		},
-		exec: async () => ({ code: 0, stdout: "deadbeef\n", stderr: "", killed: false }),
+		exec: async (_cmd: string, args: string[]) => {
+			execCalls.push(args.map(String));
+			return { code: 0, stdout: "deadbeef\n", stderr: "", killed: false };
+		},
 	} as never;
 
 	factory(pi);
 	assert.ok(command, "ralphish command registered");
 	assert.ok(tool && tool.name === "goal_update", "goal_update tool registered");
+	assert.ok(!handlers.has("turn_end"), "per-turn snapshot handler is gone (event-based chain)");
+
+	// commit messages written to the snapshot chain so far, in order
+	const commitMessages = () =>
+		execCalls
+			.filter((a) => a[0] === "commit-tree")
+			.map((a) => String(a[a.indexOf("-m") + 1]));
 
 	const ui = {
 		notify: (message: string, type = "info") => notifications.push({ message, type }),
@@ -198,6 +211,7 @@ async function main() {
 		notifications.some((n) => n.message.includes("hungry-einstein") && n.message.includes("11111111-aaaa")),
 		"resumed notification names the loop",
 	);
+	assert.ok(commitMessages().includes("loop: resumed from 11111111"), "resume root commit is event-tagged");
 
 	// --- 3. guards --------------------------------------------------------------
 	// now running: resume must refuse
@@ -211,6 +225,7 @@ async function main() {
 	// reset module state to idle via abort; abort also frees the footer
 	await command!.handler("abort", ctx);
 	assert.ok(statuses.some((s) => s.text === undefined), "abort clears the footer status");
+	assert.ok(commitMessages().includes("loop: aborted"), "abort commits a chapter mark");
 	await command!.handler("resume deadbeef-0000", ctx);
 	assert.ok(
 		notifications.some((n) => n.message.includes('No resumable loop for session "deadbeef-0000"')),
@@ -295,6 +310,7 @@ async function main() {
 	);
 	const live2 = statuses.filter((s) => s.text !== undefined).at(-1);
 	assert.match(live2!.text!, /^⟳ nostalgic-turing · 1\/1 · README$/, "footer updated for the resumed loop");
+	assert.ok(commitMessages().includes("loop: resumed from 22222222"), "picker resume commits its root");
 
 	// --- 8. goal_update completes the loop ----------------------------------------
 	const result = (await tool!.execute("id1", { status: "done", note: "all done" }, undefined, undefined, ctx2)) as {
@@ -309,8 +325,103 @@ async function main() {
 	assert.ok(sentMessages.some((m) => m.includes("Ralph loop complete")), "completion message sent");
 	const tombstone = statuses.filter((s) => s.text !== undefined).at(-1);
 	assert.match(tombstone!.text!, /^✓ nostalgic-turing · 1\/1 complete$/, "footer tombstone on completion");
+	assert.ok(commitMessages().includes("loop: complete"), "completion commits a chapter mark");
 
-	console.log("ALL RESUME/NAMING/STATUS TESTS PASSED");
+	// --- 9. event-based snapshot chain -------------------------------------------
+	// A loop with two pending tasks, resumed in its own session, then driven
+	// through a task transition and the compaction ladder to the emergency
+	// tier — verifying the event-tagged commits and the armed-snapshot ordering.
+	await mk("88888888-hhhh-4hhh-8hhh-888888888888", {
+		"goal.md": "# Two tasks\n",
+		"task01.md": "# First\n",
+		"task02.md": "# Second\n",
+	});
+	await fs.writeFile(path.join(ralphishRoot, "88888888-hhhh-4hhh-8hhh-888888888888", "name"), "eager-curie\n", "utf8");
+	const ctx3 = {
+		cwd,
+		mode: "tui",
+		hasUI: false,
+		ui,
+		// a bogus model + ok auth lets the emergency evaluator get far enough to
+		// read the snapshot diff (the LLM call itself fails and falls back)
+		model: { provider: "bogus", modelId: "x" },
+		modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }) },
+		sessionManager: {
+			getSessionId: () => "88888888-hhhh-4hhh-8hhh-888888888888",
+			getEntries: () => [],
+			getBranch: () => [],
+		},
+		compact: () => {},
+	} as never;
+	await command!.handler("resume 88888888-hhhh-4hhh-8hhh-888888888888", ctx3);
+	assert.ok(commitMessages().includes("loop: resumed from 88888888"), "own-session resume commits its root");
+
+	// task transition: event-tagged milestone carrying the note
+	const r9 = (await tool!.execute("id2", { status: "done", note: "first one done" }, undefined, undefined, ctx3)) as {
+		content: Array<{ type: string; text: string }>;
+		terminate?: boolean;
+	};
+	assert.match(r9.content[0]!.text, /Task marked done/, "transition reports the mark");
+	assert.equal(r9.terminate, true, "transition terminates the run (reset follows)");
+	assert.ok(commitMessages().includes("task/done: first one done"), "transition commit is event-tagged");
+	const plan8888 = path.join(ralphishRoot, "88888888-hhhh-4hhh-8hhh-888888888888", "PLAN");
+	const files8888 = await fs.readdir(plan8888);
+	assert.ok(files8888.includes("task01.done.md"), "task01 renamed with stem preserved");
+	assert.ok(files8888.includes("task02.md"), "task02 still pending");
+
+	// compaction ladder: chapter marks, counter to the emergency tier, armed ordering
+	const beforeCompact = handlers.get("session_before_compact")!;
+	const afterCompact = handlers.get("session_compact")!;
+	const prep = { messagesToSummarize: [], turnPrefixMessages: [] };
+	const threshold = { reason: "threshold", preparation: prep };
+
+	const r1 = await beforeCompact(threshold, ctx3);
+	assert.equal(r1, undefined, "ordinary threshold compaction is not hijacked");
+	assert.ok(commitMessages().includes("compact: auto #1"), "threshold compaction commits a chapter mark");
+	await afterCompact({ reason: "threshold", willRetry: false, fromExtension: false }, ctx3);
+
+	await beforeCompact(threshold, ctx3);
+	await afterCompact({ reason: "threshold", willRetry: false, fromExtension: false }, ctx3);
+	await beforeCompact(threshold, ctx3);
+	await afterCompact({ reason: "threshold", willRetry: false, fromExtension: false }, ctx3);
+	assert.ok(commitMessages().includes("compact: auto #3"), "counter climbs per threshold compaction");
+
+	// #4 hits the emergency tier: the armed chapter mark must land BEFORE the
+	// evaluator reads the diff (the ordering that keeps evidence fresh).
+	const sentBefore = sentMessages.length;
+	const rEm = (await beforeCompact(
+		{ reason: "threshold", preparation: { ...prep, firstKeptEntryId: "e1", tokensBefore: 123 } },
+		ctx3,
+	)) as { compaction?: { details?: { emergency?: boolean } } };
+	assert.ok(rEm?.compaction?.details?.emergency, "emergency tier hijacks the compaction");
+	const armedIdx = execCalls.findIndex((a) => a.includes("compact: auto #4 — evaluator armed"));
+	assert.ok(armedIdx >= 0, "armed chapter mark committed");
+	const evalIdx = execCalls.findIndex((a) => a[0] === "log" && a.includes("--oneline"));
+	assert.ok(evalIdx > armedIdx, "evaluator diff runs AFTER the armed snapshot");
+	await afterCompact(
+		{ reason: "threshold", willRetry: false, fromExtension: true, compactionEntry: { details: { ralph: true, emergency: true } } },
+		ctx3,
+	);
+	assert.equal(sentMessages.length, sentBefore + 1, "emergency reset sends a continuation");
+	const st9 = entries.filter((e) => e.type === "ralphish-state").at(-1)?.data as { autoCompactions: number };
+	assert.equal(st9.autoCompactions, 0, "ralph reset zeroes the compaction counter");
+
+	// manual /compact mid-loop is a chapter mark too
+	const rMan = await beforeCompact({ reason: "manual", preparation: prep }, ctx3);
+	assert.equal(rMan, undefined, "manual compaction is not hijacked");
+	assert.ok(commitMessages().includes("compact: manual"), "manual compaction commits a chapter mark");
+	await afterCompact({ reason: "manual", willRetry: false, fromExtension: false }, ctx3);
+
+	// compactions carrying customInstructions (our ralph resets) never snapshot
+	const marks = commitMessages().length;
+	await beforeCompact({ customInstructions: "(reset)", reason: "threshold", preparation: prep }, ctx3);
+	assert.equal(commitMessages().length, marks, "ralph reset adds no compact commit");
+
+	// abort: the final chapter mark
+	await command!.handler("abort", ctx3);
+	assert.equal(commitMessages().at(-1), "loop: aborted", "abort commits the final chapter mark");
+
+	console.log("ALL RESUME/NAMING/STATUS/SNAPSHOT-EVENT TESTS PASSED");
 }
 
 main().catch((err) => {

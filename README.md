@@ -162,10 +162,23 @@ can be resumed in place (no copy, no archive).
   ARCHIVED         marker: this plan was resumed into another session
 ```
 
-Per-turn snapshots are committed to `refs/ralphish/<session-id>` using a
-separate git index, so the user's `HEAD`, branch, and staging area are never
-touched. The chain is used to produce evidence diffs for the emergency
-evaluator.
+One commit per **major event** is written to `refs/ralphish/<session-id>`
+using a separate git index, so the user's `HEAD`, branch, and staging area
+are never touched. The chain is used to produce evidence diffs for the
+emergency evaluator, and doubles as a human-readable timeline of the loop
+(full design: [`RALPHISH-DESIGN-COMMIT-REVAMP.md`](RALPHISH-DESIGN-COMMIT-REVAMP.md)).
+
+| event                                   | commit message                              |
+| --------------------------------------- | ------------------------------------------- |
+| loop start (`/ralphish approve`)        | `loop: commenced`                           |
+| task transition (`goal_update`)         | `task/done: <note>` / `task/fail:` / `task/skip:` |
+| mid-task compaction (auto / manual)     | `compact: auto #k` / `compact: manual`      |
+| loop resumed                            | `loop: resumed from <id8>`                  |
+| loop complete (all tasks done)          | `loop: complete`                            |
+| loop aborted / evaluator reports stuck  | `loop: aborted` / `loop: aborted (stuck)`   |
+
+A `/ralphish revert` picker over this event timeline is planned — see the
+design doc.
 
 ## Auto-continue (built-in, loop-scoped)
 

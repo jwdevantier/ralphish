@@ -51,8 +51,9 @@
  *
  * Ground truth (the whole ./.ralphish/<session>/) is NEVER directly writable by
  * the LLM in running mode — only goal_update (and approve) change it. The
- * snapshot chain (refs/ralphish/<session>) records per-turn commits without
- * touching the user's index, HEAD, or branch (doc §3.4).
+ * snapshot chain (refs/ralphish/<session>) records one commit per major
+ * event (task transitions, compactions, loop lifecycle) without touching the
+ * user's index, HEAD, or branch (see RALPHISH-DESIGN-COMMIT-REVAMP.md).
  *
  * STANDALONE AUTO-CONTINUE: this extension brings its own post-compaction
  * continuation, active ONLY while a loop is running (state.mode === "running"):
@@ -510,7 +511,8 @@ async function evaluatorMarks(markDone: number[], markFail: number[], reason: st
 }
 
 // ---------------------------------------------------------------------------
-// Git snapshot chain (doc §3.4) — per-turn commits on refs/ralphish/<id>
+// Git snapshot chain — one commit per major event on refs/ralphish/<id>.
+// Event table and rationale: RALPHISH-DESIGN-COMMIT-REVAMP.md.
 // ---------------------------------------------------------------------------
 
 async function gitExec(pi: ExtensionAPI, ctx: ExtensionContext, args: string[]): Promise<string> {
@@ -668,13 +670,6 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// --- snapshot chain per turn (doc §3.4) ------------------------------------
-
-	pi.on("turn_end", async (event, ctx) => {
-		if (state.mode !== "running") return;
-		await snapshot(pi, ctx, `turn ${event.turnIndex}`).catch(() => {});
-	});
-
 	// --- the Ralph reset: custom compaction (doc §5.6) --------------------------
 
 	pi.on("session_before_compact", async (event, ctx) => {
@@ -690,6 +685,22 @@ export default function (pi: ExtensionAPI) {
 					details: { ralph: true },
 				},
 			};
+		}
+
+		// Event-based snapshots (RALPHISH-DESIGN-COMMIT-REVAMP.md): mid-task
+		// compactions are chapter marks — revert points, fresh evidence for the
+		// evaluator below, explicit flail markers. Our own ralph resets carry
+		// customInstructions and never reach this branch (the preceding
+		// goal_update event just committed).
+		if (state.mode === "running" && !event.customInstructions) {
+			if (event.reason === "threshold") {
+				const armed = state.autoCompactions >= MAX_AUTO_COMPACTIONS ? " — evaluator armed" : "";
+				await snapshot(pi, ctx, `compact: auto #${state.autoCompactions + 1}${armed}`).catch(() => {});
+				persist(pi);
+			} else if (event.reason === "manual") {
+				await snapshot(pi, ctx, "compact: manual").catch(() => {});
+				persist(pi);
+			}
 		}
 
 		// Emergency tier (doc §5.6): N automatic compactions without a goal
@@ -748,7 +759,7 @@ export default function (pi: ExtensionAPI) {
 
 	const goalUpdateParams = Type.Object({
 		status: StringEnum(["done", "fail", "skip"] as const),
-		note: Type.String({ description: "One line; becomes the git snapshot commit message" }),
+		note: Type.String({ description: "One line; becomes the task snapshot's commit message" }),
 		task: Type.Optional(
 			Type.Number({ description: "Task number to transition. Defaults to the current (lowest pending) task." }),
 		),
@@ -770,7 +781,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			try {
 				const next = await transitionTask(params.status, params.note, params.task);
-				await snapshot(pi, ctx, params.note); // milestone commit, message = note
+				await snapshot(pi, ctx, `task/${params.status}: ${params.note}`); // milestone commit, event-tagged
 
 				if (next !== null) {
 					// More work: reset to the next task. pendingReset is guarded so a
@@ -790,6 +801,7 @@ export default function (pi: ExtensionAPI) {
 				// Loop complete: end it. No reset, no further auto-continue.
 				state.mode = "idle";
 				persist(pi);
+				await snapshot(pi, ctx, "loop: complete").catch(() => {});
 				const card = await buildGoalCard().catch(() => state.goal);
 				try {
 					await pi.sendUserMessage(`Ralph loop complete — all tasks finished.\n\n${card}`, { deliverAs: "followUp" });
@@ -928,7 +940,7 @@ export default function (pi: ExtensionAPI) {
 				await writeLoopName(sessionDir, loopName);
 				state.name = loopName;
 				// Capture the tree at loop start as the snapshot baseline.
-				await snapshot(pi, ctx, "loop commenced").catch(() => {});
+				await snapshot(pi, ctx, "loop: commenced").catch(() => {});
 				state.lastResetCommit = state.prevCommit;
 				persist(pi);
 				await refreshLoopStatus(ctx);
@@ -1057,7 +1069,7 @@ export default function (pi: ExtensionAPI) {
 					state.autoCompactions = 0;
 					state.prevCommit = null;
 					state.lastResetCommit = null;
-					await snapshot(pi, ctx, `loop resumed (from ${target.sessionId})`).catch(() => {});
+					await snapshot(pi, ctx, `loop: resumed from ${target.sessionId.slice(0, 8)}`).catch(() => {});
 					state.lastResetCommit = state.prevCommit;
 					persist(pi);
 					await refreshLoopStatus(ctx);
@@ -1081,6 +1093,7 @@ export default function (pi: ExtensionAPI) {
 				state.mode = "idle";
 				state.pendingReset = false;
 				persist(pi);
+				await snapshot(pi, ctx, "loop: aborted").catch(() => {});
 				ctx.ui.setStatus("ralphish", undefined); // free the footer
 				ctx.ui.notify("ralphish: loop aborted — auto-continue disabled.", "info");
 				return;
@@ -1273,6 +1286,7 @@ async function reconcileForEmergencyReset(
 			state.mode = "idle";
 			state.pendingReset = false;
 			persist(pi);
+			await snapshot(pi, ctx, "loop: aborted (stuck)").catch(() => {});
 			ctx.ui.setStatus("ralphish", undefined);
 			if (ctx.hasUI) ctx.ui.notify("ralphish: evaluator reports stuck — loop ended.", "warning");
 		}
