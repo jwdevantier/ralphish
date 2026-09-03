@@ -27,7 +27,8 @@
  * atomic `fs.rename`s.
  *
  * Surface:
- *   /ralphish plan [topic]   workshop: discuss with the human, then draft PLAN/
+ *   /ralphish plan [topic]   workshop: prefill the kickoff prompt (the human
+ *                             presses Enter to open it), discuss, draft PLAN/
  *   /ralphish approve        freeze the plan; start the loop (boundary reset)
  *   /ralphish reject         cancel planning; back to normal chat
  *   /ralphish abort          abort a running loop ("error out permanently")
@@ -123,6 +124,10 @@ let state: State = {
 	lastResetCommit: null,
 };
 let sessionDir = ""; // resolved at session_start / first command use
+// Kickoff prompt armed by /ralphish plan (TUI prefill). Transient UI state —
+// used by /ralphish reject to clear the editor if it still holds, unedited,
+// the armed kickoff. Not part of the persisted State.
+let armedPlanPrompt: string | null = null;
 
 function setSessionDir(ctx: ExtensionContext): void {
 	sessionDir = path.join(ctx.cwd, ".ralphish", ctx.sessionManager.getSessionId());
@@ -428,15 +433,32 @@ export default function (pi: ExtensionAPI) {
 		persist(pi);
 	});
 
-	// --- every-turn goal-card injection (running only) ------------------------
+	// --- every-turn injections: goal card (running), workshop reminder (planning) --
 
 	pi.on("before_agent_start", async (event) => {
-		if (state.mode !== "running") return;
-		try {
-			const card = await buildGoalCard();
-			return { systemPrompt: event.systemPrompt + "\n\n" + card };
-		} catch {
-			return; // plan dir missing/malformed — don't crash the turn
+		if (state.mode === "running") {
+			try {
+				const card = await buildGoalCard();
+				return { systemPrompt: event.systemPrompt + "\n\n" + card };
+			} catch {
+				return; // plan dir missing/malformed — don't crash the turn
+			}
+		}
+		if (state.mode === "planning") {
+			// Same invariant trick as the goal card, but for the workshop: keep
+			// the agent on target every turn, not just in the kickoff message.
+			return {
+				systemPrompt:
+					event.systemPrompt +
+					"\n\n## ralphish planning workshop\n" +
+					"Converse with the human: ask focused questions and wait for answers before doing anything. " +
+					"Do not read files unless the human points you at them; never survey the codebase " +
+					"(no code-style, comment-style, or API-usage studies — ask the human instead). " +
+					"Do not implement. Everything except the plan files in " +
+					planDir() +
+					" is discarded when the plan is approved, so distill what matters into " +
+					"goal.md, context.md, and the taskNN.md files.",
+			};
 		}
 	});
 
@@ -639,20 +661,39 @@ export default function (pi: ExtensionAPI) {
 				state.goal = "";
 				persist(pi);
 				const topic = rest ? ` The human's opening topic: "${rest}".` : "";
-				await pi.sendUserMessage(
-					`Planning session.${topic} Start by discussing the work with the human — ` +
-						`what are they trying to achieve, what constraints apply, and what's already in the repo. ` +
-						`Ask clarifying questions and explore as needed; help them find the real requirements. ` +
-						`Do not implement yet.\n\n` +
-						`As you converge, create the plan in ${planDir()}:\n` +
-						`  goal.md      — the over-arching goal\n` +
-						`  context.md   — project summary / non-functional requirements\n` +
-						`  taskNN.md     — one file per task, numbered sequentially with zero-padding ` +
-						`(task01.md, task02.md, task03.md, ...). The body is free-form markdown; a leading ` +
-						`'# title', a description, and a '## verify' shell check are useful.\n\n` +
-						`When the plan is ready, the human will /ralphish approve or /ralphish reject.`,
-					{ deliverAs: "followUp" },
-				);
+				const kickoff = [
+					`Planning session for a ralphish loop.${topic}`,
+					``,
+					`This is a workshop with the human, not an exploration session. Stay on target:`,
+					``,
+					`- Talk first. Ask the human what they're trying to achieve, what constraints apply, and what the scope is — help them find the real requirements. Ask focused questions, then stop and wait for answers; no file reads before the human has replied.`,
+					`- Do not survey the codebase. Reading files "to get oriented", to learn code or comment style, or to study API usage is wasted effort here — the human knows the repo and will tell you what matters. If you genuinely need to see something specific to draft a task, say what and why; read only what the human points you at, and only the relevant parts.`,
+					`- Context is precious. The moment the plan is approved, this conversation is wiped: the loop starts with a fresh agent that sees only the plan files. Anything you read now is lost unless it lands in the plan. Distill, don't hoard.`,
+					`- Do not implement anything yet.`,
+					``,
+					`As the conversation converges, draft the plan in ${planDir()}:`,
+					`  goal.md     — the over-arching goal`,
+					`  context.md  — project summary / non-functional requirements. This is the only project context that survives the reset, so write down the key paths, commands, and conventions the executing agents will need.`,
+					`  taskNN.md   — one file per task, zero-padded (task01.md, task02.md, task03.md, ...), free-form markdown. Each task is executed by a cold agent that sees only the goal card, so make each task self-contained: name the exact files and commands, and include a '## verify' shell check.`,
+					``,
+					`When the plan looks right, say so and stop. The human will /ralphish approve or /ralphish reject.`,
+				].join("\n");
+
+				if (ctx.mode === "tui") {
+					// Prefill the editor and hand control straight back to the human: no
+					// agent turn is started by the command. The workshop opens when they
+					// press Enter — ideally after adding their own context to the kickoff.
+					armedPlanPrompt = kickoff;
+					ctx.ui.setEditorText(kickoff);
+					ctx.ui.notify(
+						"ralphish: planning armed — edit the kickoff if you like, then press Enter to open the workshop.",
+						"info",
+					);
+				} else {
+					// No interactive editor (rpc/json/print): send the kickoff directly,
+					// as before.
+					await pi.sendUserMessage(kickoff, { deliverAs: "followUp" });
+				}
 				return;
 			}
 
@@ -679,6 +720,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				state.mode = "running";
 				state.goal = goalBody.trim();
+				armedPlanPrompt = null; // kickoff has been sent (or discarded) by now
 				// Capture the tree at loop start as the snapshot baseline.
 				await snapshot(pi, ctx, "loop commenced").catch(() => {});
 				state.lastResetCommit = state.prevCommit;
@@ -695,6 +737,15 @@ export default function (pi: ExtensionAPI) {
 				}
 				state.mode = "idle";
 				persist(pi);
+				// If the armed kickoff is still sitting unedited in the editor, clear it.
+				if (armedPlanPrompt !== null && ctx.mode === "tui") {
+					try {
+						if (ctx.ui.getEditorText() === armedPlanPrompt) ctx.ui.setEditorText("");
+					} catch {
+						/* editor unavailable — leave it */
+					}
+					armedPlanPrompt = null;
+				}
 				ctx.ui.notify("Planning cancelled. Back to normal chat (plan files left in place).", "info");
 				return;
 			}
@@ -714,7 +765,7 @@ export default function (pi: ExtensionAPI) {
 
 			ctx.ui.notify(
 				"usage:\n" +
-					"  /ralphish plan [topic]   start a planning workshop (discuss with the human)\n" +
+					"  /ralphish plan [topic]   arm a planning workshop (kickoff is prefilled; press Enter to start)\n" +
 					"  /ralphish approve        sign off the plan and start the loop\n" +
 					"  /ralphish reject         cancel planning, back to normal chat\n" +
 					"  /ralphish abort          abort a running loop",

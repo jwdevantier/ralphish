@@ -58,7 +58,8 @@ LLM's stem is preserved on rename (`task1.md` → `task1.done.md`).
 ## Surface
 
 ```
-/ralphish plan [topic]   workshop: discuss with the human, then draft PLAN/
+/ralphish plan [topic]   workshop: prefill the kickoff prompt (TUI — you press
+                         Enter to open it), discuss, then draft PLAN/
 /ralphish approve        freeze the plan; start the loop (boundary reset)
 /ralphish reject         cancel planning; back to normal chat
 /ralphish abort          abort a running loop ("error out permanently")
@@ -71,6 +72,34 @@ the one tool the LLM uses, and it is only active while a loop is running. It
 operates on the **current** task (lowest pending) by default; the optional
 `task` selects a specific number. `status` is `done` | `fail` | `skip` — the
 filename suffix verbatim.
+
+## Planning discipline (context is precious)
+
+`/ralphish plan` does **not** start an agent turn. In the TUI it prefills the
+editor with the workshop kickoff and returns control to you: review it, edit
+it, add your own context, then press Enter to open the workshop. (In rpc/json /
+print mode it sends the kickoff directly, as before. `/ralphish reject` clears
+the prefill if it is still sitting unedited in the editor.)
+
+The kickoff — plus a short reminder injected into the system prompt on *every*
+turn while planning is active (the same context-invariant trick as the goal
+card) — instructs the agent to:
+
+- **talk first**: ask focused questions and wait for answers; no file reads
+  before you have replied;
+- **not survey the codebase**: no reading files "to get oriented", no
+  code-style / comment-style / API-usage studies — you know the repo and will
+  say what matters; the agent reads only files you point it at;
+- **not implement** anything;
+- **distill, not hoard**: at approve the whole planning conversation is wiped
+  (boundary reset) and the loop starts with a fresh agent that sees only the
+  plan files — anything the agent read during planning is *lost unless it
+  landed in the plan*. That is why `context.md` exists: it is the only project
+  context that survives.
+
+This keeps planning context-cheap, which matters because planning is exactly
+the kind of "big leap" that otherwise eats a context window — the one thing a
+Ralph loop is supposed to protect you from.
 
 ## Off-limits
 
