@@ -155,7 +155,7 @@ async function main() {
 
 	// subcommand completion
 	const subs = (await command!.getArgumentCompletions?.("re")) as Array<{ value: string }>;
-	assert.deepEqual(subs.map((s) => s.value), ["reject", "resume"], "subcommand completion");
+	assert.deepEqual(subs.map((s) => s.value), ["reject", "resume", "revert"], "subcommand completion");
 
 	// --- 2. resume by session id (print mode: direct, no picker) ---------------
 	await command!.handler("resume 11111111-aaaa-4aaa-8aaa-111111111111", ctx);

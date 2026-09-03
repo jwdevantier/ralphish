@@ -12,5 +12,5 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["ralphish.ts", "test/resume.test.ts"]
+  "include": ["ralphish.ts", "test/resume.test.ts", "test/revert.test.ts"]
 }

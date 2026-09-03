@@ -63,6 +63,8 @@ LLM's stem is preserved on rename (`task1.md` → `task1.done.md`).
 /ralphish approve        freeze the plan; start the loop (boundary reset)
 /ralphish reject         cancel planning; back to normal chat
 /ralphish resume [id]    resume an earlier loop (picker, most recent first)
+/ralphish revert [sha]   one-way revert to an event snapshot (picker; re-arms
+                         affected tasks, drops later chain commits)
 /ralphish abort          abort a running loop ("error out permanently")
 
 goal_update(status, note[, task])   mark a task done/fail/skip → reset to next
@@ -176,9 +178,22 @@ emergency evaluator, and doubles as a human-readable timeline of the loop
 | loop resumed                            | `loop: resumed from <id8>`                  |
 | loop complete (all tasks done)          | `loop: complete`                            |
 | loop aborted / evaluator reports stuck  | `loop: aborted` / `loop: aborted (stuck)`   |
+| `/ralphish revert`                       | `revert: to <sha8> — dropped N, re-armed M` |
 
-A `/ralphish revert` picker over this event timeline is planned — see the
-design doc.
+`/ralphish revert` rewinds the loop to any event snapshot (picker, most
+recent first, icons per event; or `/ralphish revert <sha>` by prefix — TAB
+completes over the chain). It is a **full one-way revert**: the code tree is
+restored to the chosen commit (files added after it are deleted), tasks
+transitioned after it are **re-armed** (`taskNN.done.md` → `taskNN.md`, dated
+via `log.md` vs the commit date), and the chain ref itself moves back — later
+commits are dropped from the log for good (no undo). A `revert:` marker
+commit lands on top so the timeline records it. If pending tasks remain the
+loop re-enters immediately at the first one (boundary reset); otherwise it
+stays idle. Guards: idle only (`/ralphish abort` first) and requires a chain
+in this session (predecessor chains are reachable through resume roots, so a
+resumed loop can revert into its own history). Untracked files that were
+never committed are left alone; anything the chain committed after the
+target is deleted.
 
 ## Auto-continue (built-in, loop-scoped)
 
@@ -245,7 +260,8 @@ system-prompt injection) is assembled by reading the plan dir — no parsing:
 cd ralphish.ext
 npm install
 npx tsc --noEmit                             # type-check (no emit)
-node --experimental-strip-types test/resume.test.ts   # integration tests
+node --experimental-strip-types test/resume.test.ts   # integration tests (mock git)
+node --experimental-strip-types test/revert.test.ts   # revert tests (real git repo)
 ```
 
 ralphish.ts is the whole extension; there is no build step. pi loads it
@@ -260,5 +276,8 @@ Runtime peers: `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
 ## Status
 
 Compiles clean (`tsc --noEmit`); the resume flow, loop naming, footer status,
-and goal_update completion are covered by `test/resume.test.ts` (run against
-a mock ExtensionAPI). Not yet exercised end-to-end inside a live pi session.
+goal_update completion, and the event-based snapshot chain are covered by
+`test/resume.test.ts` (mock ExtensionAPI); `/ralphish revert` — picker, one-way
+rewind, full-tree restore, task re-arm — is covered by `test/revert.test.ts`,
+which runs against a **real git repository**. Not yet exercised end-to-end
+inside a live pi session.

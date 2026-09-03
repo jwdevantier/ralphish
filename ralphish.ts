@@ -38,6 +38,10 @@
  *   /ralphish reject         cancel planning; back to normal chat
  *   /ralphish resume [id]    continue an earlier session's plan (picker, most
  *                             recent first) — PLAN/ is copied into this session
+ *   /ralphish revert [sha]    one-way revert to an event snapshot (picker):
+ *                             restore the code tree, re-arm tasks transitioned
+ *                             after it, drop the later chain commits, re-enter
+ *                             the loop (or stay idle if nothing is pending)
  *   /ralphish abort          abort a running loop ("error out permanently")
  *   footer status            "⟳ hungry-einstein · 3/7 · Fix the linker" while
  *                            a loop runs (ctx.ui.setStatus); "✓ …" when done
@@ -136,12 +140,14 @@ let state: State = {
 	lastResetCommit: null,
 };
 let sessionDir = ""; // resolved at session_start / first command use
+let repoCwd = ""; // ctx.cwd, resolved alongside sessionDir (git for completions)
 // Kickoff prompt armed by /ralphish plan (TUI prefill). Transient UI state —
 // used by /ralphish reject to clear the editor if it still holds, unedited,
 // the armed kickoff. Not part of the persisted State.
 let armedPlanPrompt: string | null = null;
 
 function setSessionDir(ctx: ExtensionContext): void {
+	repoCwd = ctx.cwd;
 	sessionDir = path.join(ctx.cwd, ".ralphish", ctx.sessionManager.getSessionId());
 }
 
@@ -515,12 +521,16 @@ async function evaluatorMarks(markDone: number[], markFail: number[], reason: st
 // Event table and rationale: RALPHISH-DESIGN-COMMIT-REVAMP.md.
 // ---------------------------------------------------------------------------
 
-async function gitExec(pi: ExtensionAPI, ctx: ExtensionContext, args: string[]): Promise<string> {
-	const result = await pi.exec("git", args, { cwd: ctx.cwd, timeout: 30_000 });
+async function gitExecCwd(pi: ExtensionAPI, cwd: string, args: string[]): Promise<string> {
+	const result = await pi.exec("git", args, { cwd, timeout: 30_000 });
 	if (result.code !== 0) {
 		throw new Error(`git ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
 	}
 	return result.stdout;
+}
+
+async function gitExec(pi: ExtensionAPI, ctx: ExtensionContext, args: string[]): Promise<string> {
+	return gitExecCwd(pi, ctx.cwd, args);
 }
 
 async function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, message: string): Promise<void> {
@@ -537,6 +547,199 @@ async function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, message: string
 		state.prevCommit = commit;
 	} finally {
 		process.env.GIT_INDEX_FILE = prevIndex;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// /ralphish revert — one-way rewind of the loop to an event snapshot.
+// Design: RALPHISH-DESIGN-COMMIT-REVAMP.md ("revert" section).
+// ---------------------------------------------------------------------------
+
+interface ChainCommit {
+	sha: string;
+	sha8: string;
+	date: string; // committer date, ISO 8601 (second precision, %cI)
+	message: string;
+}
+
+// Chain roots of resumed loops: `loop: resumed from <id8>` (event format) and
+// the legacy `loop resumed (from <full-id>)`. Used to walk back through the
+// loop's lineage across sessions.
+const RESUME_ROOT_RE = /^loop:? resumed (?:from |\(from )([0-9a-f-]{8,36})/;
+
+// log.md transition lines (goal_update and evaluator alike):
+//   - <ISO> task01 (Title) → done — note
+//   - <ISO> task1 (task01.md) → fail — (evaluator) reason   (legacy shapes ok)
+const TRANSITION_LOG_RE = /^- (\d{4}-\d{2}-\d{2}T[0-9:.]+Z) (task\S+).*→ (done|fail|skip)\b/;
+
+/** Picker icon per event type; neutral dot for legacy/unknown messages. */
+function eventIcon(message: string): string {
+	if (message.startsWith("task/done:")) return "✓";
+	if (message.startsWith("task/fail:")) return "✗";
+	if (message.startsWith("task/skip:")) return "⤴";
+	if (message.startsWith("compact:")) return "⟳";
+	if (message.startsWith("loop:")) return "▶";
+	if (message.startsWith("revert:")) return "↩";
+	return "·";
+}
+
+/** Picker label for a chain commit; sha8 makes it unique. */
+function revertLabel(c: ChainCommit): string {
+	const when = c.date.replace("T", " ").slice(0, 16);
+	const msg = c.message.length > 60 ? c.message.slice(0, 57) + "…" : c.message;
+	return `${eventIcon(c.message)} ${msg} (${c.sha8}) · ${when}`;
+}
+
+/**
+ * The loop's snapshot lineage, most recent first: this session's chain, then
+ * any predecessor chains reached through resume-root commits. Legacy/unknown
+ * messages are included (neutral icon). Read-only — safe for completions.
+ */
+async function listChainCommits(pi: ExtensionAPI, cwd: string, sessionId: string): Promise<ChainCommit[]> {
+	const out: ChainCommit[] = [];
+	const seen = new Set<string>([sessionId]);
+	let current = sessionId;
+	for (let depth = 0; depth < 10; depth++) {
+		let log: string;
+		try {
+			log = await gitExecCwd(pi, cwd, ["log", "--format=%H%x1f%cI%x1f%s", "--max-count=200", `refs/ralphish/${current}`]);
+		} catch {
+			break; // no chain for this session — stop walking
+		}
+		let root = "";
+		for (const line of log.split("\n")) {
+			if (!line.trim()) continue;
+			const [sha, date, ...rest] = line.split("\x1f");
+			if (!sha || !date) continue;
+			const message = rest.join("\x1f");
+			out.push({ sha, sha8: sha.slice(0, 8), date, message });
+			root = message;
+		}
+		// The root of this chain may point at the predecessor session.
+		const m = root.match(RESUME_ROOT_RE);
+		if (!m) break;
+		let pred = m[1] ?? "";
+		if (pred.length < 36) {
+			const dirs = await fs.readdir(path.join(cwd, ".ralphish"), { withFileTypes: true }).catch(() => []);
+			pred = dirs.find((d) => d.isDirectory() && d.name.startsWith(pred))?.name ?? "";
+		}
+		if (!pred || seen.has(pred)) break;
+		seen.add(pred);
+		current = pred;
+	}
+	return out;
+}
+
+/** task stem → ISO timestamp of its LATEST transition in log.md. */
+async function latestTransitions(): Promise<Map<string, string>> {
+	const log = await fs.readFile(logFile(), "utf8").catch(() => "");
+	const ts = new Map<string, string>();
+	for (const line of log.split("\n")) {
+		const m = line.match(TRANSITION_LOG_RE);
+		if (m && m[1] && m[2]) ts.set(m[2], m[1]); // later lines win
+	}
+	return ts;
+}
+
+/**
+ * Perform the one-way revert to `target` (a commit from `commits`, the same
+ * list the picker showed — index gives the dropped count):
+ *
+ * 1. restore the code tree to the target's tree (files added after it are
+ *    deleted; untracked-never-committed files are left alone)
+ * 2. re-arm tasks transitioned after the target (rename taskNN.<st>.md →
+ *    taskNN.md), dated via log.md timestamps vs the commit date
+ * 3. rewind the chain: the ref moves to the target and a `revert:` marker
+ *    commit lands on top — commits after the target become unreachable
+ * 4. re-enter the loop at the first pending task (or stay idle if none)
+ */
+async function performRevert(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	target: ChainCommit,
+	commits: ChainCommit[],
+	triggerReset: (ctx: ExtensionContext) => void,
+): Promise<void> {
+	const dropped = commits.findIndex((c) => c.sha === target.sha);
+
+	// --- 1. restore the main tree (code only; .ralphish/ is excluded) ---
+	let restored = 0;
+	let deleted = 0;
+	const prevIndex = process.env.GIT_INDEX_FILE;
+	process.env.GIT_INDEX_FILE = indexPath();
+	try {
+		// The alt index currently matches the chain head (the last add -A), so
+		// `git diff <target>` = target → worktree over the tracked set:
+		//   A = added since the target (delete), M/D/T = restore from the target.
+		// Untracked files are invisible to the diff and stay untouched.
+		const raw = await gitExec(pi, ctx, ["diff", "--name-status", "-z", target.sha]);
+		const parts = raw.split("\0");
+		const restorePaths: string[] = [];
+		for (let i = 0; i + 1 < parts.length; i += 2) {
+			const st = parts[i] ?? "";
+			const p = parts[i + 1] ?? "";
+			if (!p) continue;
+			if (st === "A") {
+				await fs.rm(path.resolve(ctx.cwd, p), { force: true, recursive: true });
+				deleted++;
+			} else if (st === "M" || st === "D" || st === "T") {
+				restorePaths.push(p);
+			}
+		}
+		if (restorePaths.length > 0) {
+			await gitExec(pi, ctx, ["read-tree", target.sha]);
+			for (let i = 0; i < restorePaths.length; i += 100) {
+				await gitExec(pi, ctx, ["checkout-index", "-f", "--", ...restorePaths.slice(i, i + 100)]);
+			}
+			restored = restorePaths.length;
+		}
+	} finally {
+		process.env.GIT_INDEX_FILE = prevIndex;
+	}
+
+	// --- 2. re-arm tasks transitioned after the target ---
+	// Commit dates are second-precision; log lines are ms — compare floored
+	// seconds so a task whose own commit IS the target stays transitioned.
+	const cutoffSec = Math.floor(Date.parse(target.date) / 1000);
+	const transitions = await latestTransitions();
+	const rearmed: string[] = [];
+	for (const f of await fs.readdir(planDir()).catch(() => [] as string[])) {
+		const m = f.match(/^(task\S+)\.(done|fail|skip)\.md$/);
+		if (!m) continue;
+		const stem = m[1] ?? "";
+		const at = transitions.get(stem);
+		if (!at || !Number.isFinite(cutoffSec)) continue;
+		if (Math.floor(Date.parse(at) / 1000) > cutoffSec) {
+			await fs.rename(path.join(planDir(), f), path.join(planDir(), `${stem}.md`));
+			rearmed.push(stem);
+		}
+	}
+
+	// --- 3. rewind the chain (one-way) + marker commit ---
+	await appendLog(
+		`- ${new Date().toISOString()} revert: to ${target.sha8} — dropped ${dropped} commit(s), re-armed ${rearmed.length} task(s)`,
+	);
+	state.prevCommit = target.sha; // snapshot's update-ref rewinds the ref and lands the marker in one step
+	await snapshot(pi, ctx, `revert: to ${target.sha8} — dropped ${dropped}, re-armed ${rearmed.length}`);
+
+	// --- 4. re-enter the loop if there is work left ---
+	const tasks = await listTasks();
+	const pending = currentTaskOf(tasks);
+	const summary = `Reverted to ${target.sha8} "${target.message}": dropped ${dropped} commit(s), restored ${restored}, deleted ${deleted} file(s), re-armed ${rearmed.length} task(s).`;
+	if (pending) {
+		const goalBody = await fs.readFile(goalFile(), "utf8").catch(() => "");
+		state.mode = "running";
+		state.goal = goalBody.trim() || state.goal;
+		state.pendingReset = false;
+		state.autoCompactions = 0;
+		state.lastResetCommit = state.prevCommit;
+		persist(pi);
+		await refreshLoopStatus(ctx);
+		ctx.ui.notify(`${summary} Loop re-entered at task ${pending.num}/${tasks.length}.`, "info");
+		triggerReset(ctx);
+	} else {
+		persist(pi);
+		ctx.ui.notify(`${summary} No pending tasks — loop stays idle.`, "info");
 	}
 }
 
@@ -840,7 +1043,9 @@ export default function (pi: ExtensionAPI) {
 			const parts = argumentPrefix.split(/\s+/);
 			if (parts.length === 1) {
 				// subcommand completion
-				const subs = ["plan", "approve", "reject", "resume", "abort"].filter((s) => s.startsWith(parts[0] ?? ""));
+				const subs = ["plan", "approve", "reject", "resume", "revert", "abort"].filter((s) =>
+					s.startsWith(parts[0] ?? ""),
+				);
 				return subs.length > 0 ? subs.map((s) => ({ value: s, label: s })) : null;
 			}
 			if (parts[0] === "resume" && sessionDir) {
@@ -852,6 +1057,18 @@ export default function (pi: ExtensionAPI) {
 						value: c.sessionId,
 						label: c.name ? `${c.name} (${c.sessionId.slice(0, 8)})` : c.sessionId,
 						description: `${c.pending}/${c.total} pending · ${c.goalTitle.slice(0, 50)}`,
+					}));
+				return items.length > 0 ? items : null;
+			}
+			if (parts[0] === "revert" && sessionDir && repoCwd) {
+				// chain-commit completion, most recent first
+				const candidates = await listChainCommits(pi, repoCwd, path.basename(sessionDir)).catch(() => []);
+				const items = candidates
+					.filter((c) => c.sha.startsWith((parts[1] ?? "").toLowerCase()))
+					.map((c) => ({
+						value: c.sha,
+						label: `${eventIcon(c.message)} ${c.message.slice(0, 60)} (${c.sha8})`,
+						description: c.date.replace("T", " ").slice(0, 16),
 					}));
 				return items.length > 0 ? items : null;
 			}
@@ -1084,6 +1301,55 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
+			if (sub === "revert") {
+				if (state.mode === "running") {
+					ctx.ui.notify("A loop is running — /ralphish abort first (revert is one-way).", "warning");
+					return;
+				}
+				if (state.mode === "planning") {
+					ctx.ui.notify("A planning workshop is active — /ralphish approve or /ralphish reject first.", "warning");
+					return;
+				}
+				const commits = await listChainCommits(pi, ctx.cwd, ctx.sessionManager.getSessionId());
+				if (commits.length === 0) {
+					ctx.ui.notify("No snapshot chain in this session — nothing to revert.", "warning");
+					return;
+				}
+
+				let target: ChainCommit | undefined;
+				if (rest) {
+					target = commits.find((c) => c.sha.startsWith(rest.toLowerCase()));
+					if (!target) {
+						ctx.ui.notify(
+							`No chain commit matching "${rest}". Recent commits (most recent first):\n` +
+								commits.slice(0, 10).map((c) => `  ${c.sha8} ${c.message}`).join("\n"),
+							"error",
+						);
+						return;
+					}
+				} else if (ctx.hasUI) {
+					const labels = commits.map((c) => revertLabel(c));
+					const choice = await ctx.ui.select("Revert to which point? (one-way: later commits are dropped)", labels);
+					if (!choice) return; // cancelled
+					target = commits[labels.indexOf(choice)];
+					if (!target) return;
+				} else {
+					ctx.ui.notify(
+						"usage: /ralphish revert <commit> — candidates (most recent first):\n" +
+							commits.slice(0, 15).map((c) => `  ${c.sha8} ${c.message}`).join("\n"),
+						"warning",
+					);
+					return;
+				}
+
+				try {
+					await performRevert(pi, ctx, target, commits, triggerReset);
+				} catch (err) {
+					ctx.ui.notify(`revert failed: ${(err as Error).message}`, "error");
+				}
+				return;
+			}
+
 			if (sub === "abort") {
 				// Manual escape hatch for a running loop ("error out permanently").
 				if (state.mode !== "running") {
@@ -1105,6 +1371,7 @@ export default function (pi: ExtensionAPI) {
 					"  /ralphish approve        sign off the plan and start the loop\n" +
 					"  /ralphish reject         cancel planning, back to normal chat\n" +
 					"  /ralphish resume [id]    resume an earlier loop (picker, most recent first)\n" +
+					"  /ralphish revert [sha]   one-way revert to an event snapshot (picker; re-arms affected tasks)\n" +
 					"  /ralphish abort          abort a running loop",
 				"warning",
 			);

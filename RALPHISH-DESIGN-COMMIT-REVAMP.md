@@ -1,7 +1,7 @@
-# Snapshot chain revamp — event commits + planned `/ralphish revert`
+# Snapshot chain revamp — event commits + `/ralphish revert`
 
-Status: design agreed 2026-09-03; **implemented** (same day) — checklist below
-is complete. `/ralphish revert` remains future work.
+Status: design agreed 2026-09-03; **implemented** (same day; `/ralphish revert`
+followed). Checklists below are complete.
 
 ## How the present system works
 
@@ -91,26 +91,41 @@ Expected volume: ~8–12 commits per loop (patient-yalow: 326 → ~12).
    Future parsers (revert picker) must tolerate legacy entries: `turn N`,
    bare notes, unprefixed `loop commenced` → render with a neutral icon.
 
-## Planned: `/ralphish revert` (NOT in this change)
+## `/ralphish revert` (implemented)
 
 A picker **exactly like `/ralphish resume`**: `ctx.ui.select`, most recent
 first, populated from `git log refs/ralphish/<id>` of the current session
-(plus, ideally, chained predecessor sessions).
+**plus chained predecessor sessions** (the lineage is walked through resume
+roots — `loop: resumed from <id8>` and the legacy `loop resumed (from …)` —
+so a resumed loop can revert into its own earlier history).
 
-- label: event type → icon/color (`task/done` ✓ green, `task/fail` ✗ red,
-  `task/skip` ⤴, `compact` ⟳, `loop` ▶, `revert` ↩, unknown · neutral);
-  description: `<sha8> · <date> · <first line of note>`
-- **pre-revert snapshot first**: `revert: to <sha8> — <reason>` — the revert
-  itself becomes a timeline entry and is undoable
-- restore is a **full-tree restore**: alt-index `read-tree` + worktree diff —
-  must also **delete files added after** the target commit (`git restore
-  --source` alone won't)
-- snapshots exclude `.ralphish/`, so a revert restores **code only**; task
-  markers are untouched. Redoing a task = revert code + re-arm the marker
-  (rename `taskNN.done.md` → `taskNN.md`) — exact flow TBD
-- guards TBD: what to do about changes in the worktree since the chain head
-  (they are captured by the pre-revert snapshot, so nothing is lost), and
-  whether revert is allowed mid-run or only when idle
+- label: event type → icon (`task/done` ✓, `task/fail` ✗, `task/skip` ⤴,
+  `compact` ⟳, `loop` ▶, `revert` ↩, unknown/legacy ·) + `<sha8>` (unique) +
+  date; `/ralphish revert <sha>` works by prefix, TAB completes over the chain
+- **one-way, confirmed**: the ref moves back to the target commit — later
+  commits are dropped from the log for good (they become unreachable; no
+  reflog is kept for `refs/ralphish/*`). A `revert: to <sha8> — dropped N,
+  re-armed M` **marker commit** lands on top so the timeline records the
+  revert. (This supersedes the earlier "pre-revert snapshot makes it undoable"
+  idea — the user explicitly wants a full one-way revert.)
+- restore is a **full-tree restore** via the alt index: `git diff
+  --name-status -z <target>` (worktree vs target, tracked set from the
+  chain-head index) → `A` entries are **deleted** (`git restore --source`
+  alone wouldn't), `M`/`D`/`T` entries are restored with `read-tree` +
+  `checkout-index -f`. Untracked files the chain never committed are left
+  alone (and get committed by the marker if still present)
+- **task re-arm**: tasks transitioned after the target are renamed back to
+  pending (`taskNN.<status>.md` → `taskNN.md`). Dating: each `log.md`
+  transition line carries an ms-precision ISO timestamp; commit dates are
+  second-precision `%cI` — compare floored seconds so the task whose own
+  commit IS the target stays transitioned. Tasks with no log line (manual
+  renames) are left alone
+- **re-entry**: if pending tasks remain, the loop re-enters at the first one
+  (goal from `goal.md`, fresh `autoCompactions`, `lastResetCommit` = marker,
+  boundary reset via `triggerReset`); otherwise it stays idle
+- guards: **idle only** (`/ralphish abort` first — no mid-run reverts),
+  planning workshop must be closed, and the session needs a chain (arg
+  required in print mode, with a candidate list in the usage message)
 
 ## Implementation checklist (this change)
 
@@ -125,4 +140,7 @@ first, populated from `git log refs/ralphish/<id>` of the current session
 - [x] header comments + README (snapshot section, event table, revert pointer)
 - [x] tests: compaction snapshots incl. "evaluator armed" ordering, no
       snapshot for ralph resets, `turn_end` gone, event message formats
-- NOT in scope: `/ralphish revert` itself
+- [x] `/ralphish revert`: picker + sha-prefix arg + completions, full-tree
+      restore (delete-after-target incl.), task re-arm via log timestamps,
+      one-way ref rewind with marker commit, loop re-entry, guards — covered
+      by `test/revert.test.ts` against a real git repo
