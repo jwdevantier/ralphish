@@ -1,0 +1,176 @@
+# ralphish
+
+A pi extension: a goal-driven **Ralph loop** with a human-sign-off planning
+workshop, a built-in **loop-scoped auto-continue**, and an
+**evaluator-backed emergency reset**. Designed to keep long, unsupervised
+coding-agent sessions on-goal instead of drifting or flailing through repeated
+compactions.
+
+The full design rationale lives in [`dsv4p-session-mgmt.md`](../dsv4p-session-mgmt.md) §5.
+The original sketch is [`training-wheels.md`](../training-wheels.md).
+
+## The idea
+
+The loop is a **context invariant, not a state machine.** Once the plan
+exists, every turn injects the goal card into the system prompt, and every
+goal transition resets the context. So Ctrl-C → ask a question → "continue"
+just works — there is no `/status` to babysit.
+
+## The plan = a directory (filesystem is the state)
+
+There is **no plan parser** and **no goal.md serializer**. The plan is a
+directory of files; task status is a **filename suffix**, and the current task
+is the lowest-numbered `taskNN.md` with no `.{done,fail,skip}` suffix —
+derivable by anyone with `ls`, surviving compaction/crash with nothing to get
+out of sync. `goal_update` transitions are atomic `fs.rename`s.
+
+```
+./.ralphish/<session-id>/PLAN/
+  goal.md           over-arching goal (prose; frozen at approve)
+  context.md        project summary / non-functional requirements (prose)
+  taskNN.md         a pending task (free-form markdown body)
+  taskNN.done.md     …after goal_update(done)   (renamed from taskNN.md)
+  taskNN.fail.md     …after goal_update(fail)
+  taskNN.skip.md     …after goal_update(skip)
+  log.md            append-only audit trail (extension-maintained)
+```
+
+`.ralphish/` is kept out of git via `.git/info/exclude` (added by the
+extension) so it never appears in `git status` or in the snapshot chain.
+
+A task file is just free-form markdown the agent reads wholesale, e.g.:
+
+```
+# Move files into ralphish.ext/
+
+Move the shippable package files.
+
+## verify
+test -d ralphish.ext && for f in package.json tsconfig.json; do test -f ralphish.ext/$f || exit 1; done
+```
+
+Number tasks sequentially with zero-padding (`task01`, `task02`, `task03`,
+…). Order is frozen at approve; to insert a step during planning, just renumber
+the files (the plan dir is fully writable until approve). Any `task\d+\.md` is
+accepted and sorted numerically (`task2.md` sorts before `task10.md`); the
+LLM's stem is preserved on rename (`task1.md` → `task1.done.md`).
+
+## Surface
+
+```
+/ralphish plan [topic]   workshop: discuss with the human, then draft PLAN/
+/ralphish approve        freeze the plan; start the loop (boundary reset)
+/ralphish reject         cancel planning; back to normal chat
+/ralphish abort          abort a running loop ("error out permanently")
+
+goal_update(status, note[, task])   mark a task done/fail/skip → reset to next
+```
+
+Slash commands are human-only (the LLM cannot invoke them); `goal_update` is
+the one tool the LLM uses, and it is only active while a loop is running. It
+operates on the **current** task (lowest pending) by default; the optional
+`task` selects a specific number. `status` is `done` | `fail` | `skip` — the
+filename suffix verbatim.
+
+## Off-limits
+
+- **planning**: `./.ralphish/<session-id>/` is fully writable (the LLM drafts the
+  plan files).
+- **running** (after approve): the **whole** `./.ralphish/<session-id>/` is
+  off-limits to the LLM's **mutating** tools — `write`, `edit`, and `bash`
+  referencing the dir. `read`/`ls`/`grep`/`find` stay allowed so the agent can
+  inspect the plan after a reset. Only `goal_update` (an extension-internal
+  `fs.rename`) changes task status.
+
+## Layout (internal)
+
+```
+./.ralphish/<session-id>/
+  PLAN/            the plan (see above)
+  index            alternate git index for snapshot commits
+```
+
+Per-turn snapshots are committed to `refs/ralphish/<session-id>` using a
+separate git index, so the user's `HEAD`, branch, and staging area are never
+touched. The chain is used to produce evidence diffs for the emergency
+evaluator.
+
+## Auto-continue (built-in, loop-scoped)
+
+This extension brings its **own** post-compaction continuation, so it is
+standalone — it does not require a separate `auto-continue` extension.
+
+The continuation is active **only while a ralph loop is running**
+(`state.mode === "running"`):
+
+| situation                                        | behavior                         |
+| ------------------------------------------------ | -------------------------------- |
+| running + Ralph reset (boundary or emergency)    | goal-card continuation           |
+| running + ordinary `manual`/`threshold` compaction | short "keep going" nudge       |
+| **not** running + any compaction                 | **nothing** (completely inert)   |
+| overflow recovery (`willRetry`)                  | nothing (pi auto-retries)        |
+
+When the goal is reached (last task transitioned) or the loop is aborted, the
+mode returns to `idle` and auto-continue goes inert — so normal interactive
+`/compact` outside a loop is never hijacked.
+
+**Coexistence with a global auto-continue extension:** if you also run a
+separate auto-continue extension, it will double-fire during a loop. Either
+uninstall it, or add this guard to its `session_compact` handler so it defers
+to Ralph resets:
+
+```ts
+if (event.fromExtension && (event.compactionEntry?.details as any)?.ralph) return;
+```
+
+## The Ralph reset (two tiers)
+
+A Ralph reset is a custom compaction whose summary is the canonical **goal
+card** and whose cut point discards everything back to the latest user
+message. Module state survives (compaction does not rebind extensions).
+
+1. **Boundary reset** — `goal_update` → `agent_settled` →
+   `ctx.compact({ customInstructions: "ralph-reset" })`. Cheap, deterministic.
+2. **Emergency reset** — after `MAX_AUTO_COMPACTIONS` (3) ordinary threshold
+   compactions without a goal transition, the next threshold compaction runs
+   an **LLM evaluation** over the recent transcript + the snapshot diff since
+   the last reset, reconciles `goal.md` from that *evidence* (not the agent's
+   self-report), and resets with the reconciled card. If the evaluator reports
+   the agent is stuck with zero completions, the loop ends. Any evaluator
+   failure falls back to a deterministic goal-card reset.
+
+The canonical goal card (used verbatim as the reset summary and the per-turn
+system-prompt injection) is assembled by reading the plan dir — no parsing:
+
+```
+## Goal           <contents of goal.md>
+## Context         <contents of context.md>
+## Last transition <last line of log.md>
+## Current task   <contents of the current taskNN.md, read wholesale>
+## Remaining      - task01.done.md   (the raw `ls` of PLAN/ — suffixes show status)
+                 - task02.md        (the first unsuffixed one is current)
+                 - task03.md
+## Tools          Mark the current task done/fail/skip with goal_update(status, note[, task]).
+```
+
+## Build / verify
+
+```sh
+cd ralphish.ext
+npm install
+npx tsc --noEmit     # type-check (no emit)
+```
+
+ralphish.ts is the whole extension; there is no build step. pi loads it
+directly via its `pi.extensions` entry in `package.json`.
+
+## Dependencies
+
+Runtime peers: `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
+`typebox`. The emergency evaluator uses `complete` from
+`@earendil-works/pi-ai/compat` and the session's current model + credentials.
+
+## Status
+
+Compiles clean (`tsc --noEmit`). Not yet exercised end-to-end inside a live pi
+session — see `RALPHISH-PLAN.md` §4 task 7 for the manual verification script.

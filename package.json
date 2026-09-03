@@ -1,0 +1,29 @@
+{
+  "name": "ralphish",
+  "version": "0.1.0",
+  "description": "pi extension: goal-driven Ralph loop with a planning workshop, loop-scoped auto-continue, and evaluator-backed emergency resets",
+  "type": "module",
+  "license": "BSD-2-Clause",
+  "main": "ralphish.ts",
+  "files": [
+    "ralphish.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./ralphish.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.80.7",
+    "@earendil-works/pi-ai": "^0.80.7",
+    "@types/node": "^22.0.0",
+    "typebox": "^1.1.38",
+    "typescript": "^5.9.3"
+  }
+}
