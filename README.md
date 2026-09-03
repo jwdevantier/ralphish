@@ -62,9 +62,13 @@ LLM's stem is preserved on rename (`task1.md` → `task1.done.md`).
                          Enter to open it), discuss, then draft PLAN/
 /ralphish approve        freeze the plan; start the loop (boundary reset)
 /ralphish reject         cancel planning; back to normal chat
+/ralphish resume [id]    resume an earlier loop (picker, most recent first)
 /ralphish abort          abort a running loop ("error out permanently")
 
 goal_update(status, note[, task])   mark a task done/fail/skip → reset to next
+
+footer status            ⟳ hungry-einstein · 3/7 · Fix the linker  (live while
+                         a loop runs; ✓ … once it completes)
 ```
 
 Slash commands are human-only (the LLM cannot invoke them); `goal_update` is
@@ -72,6 +76,22 @@ the one tool the LLM uses, and it is only active while a loop is running. It
 operates on the **current** task (lowest pending) by default; the optional
 `task` selects a specific number. `status` is `done` | `fail` | `skip` — the
 filename suffix verbatim.
+
+## Loop names & the status line
+
+Every loop gets a docker-style name — `hungry-einstein` — allocated at
+`approve` (unique across `./.ralphish/`), kept in
+`.ralphish/<session-id>/name`, and inherited across resumes. While a loop
+runs, the pi footer shows live progress via `ctx.ui.setStatus`:
+
+    ⟳ hungry-einstein · 3/7 · Fix the linker
+
+(current task number / total tasks / current task title). The line updates on
+every `goal_update` transition and survives a pi restart. On completion it
+becomes `✓ hungry-einstein · 7/7 complete`; `/ralphish abort` frees the
+footer. The name also leads the resume-picker labels, so loops are
+recognizable at a glance instead of by session-id fragments. Names are purely
+cosmetic — agents never rely on them.
 
 ## Planning discipline (context is precious)
 
@@ -101,6 +121,27 @@ This keeps planning context-cheap, which matters because planning is exactly
 the kind of "big leap" that otherwise eats a context window — the one thing a
 Ralph loop is supposed to protect you from.
 
+## Resuming an earlier loop
+
+`/ralphish resume [session-id]` continues a loop whose plan lives in an
+earlier session's `./.ralphish/<id>/PLAN/` — after a crash, a killed terminal,
+or an abort. It lists every plan that still has pending tasks, most recent
+activity first, and copies the chosen plan into the current session's
+`.ralphish/<current-id>/PLAN/`, then starts the loop exactly like `approve`
+(boundary reset to the goal card, fresh snapshot chain). The loop keeps its
+name.
+
+- No argument in the TUI/RPC: a picker —
+  `hungry-einstein · 1/2 pending · 2025-11-04 09:12 · Fix the build · 11111111`.
+  With an argument the session-id is used directly (the only form in
+  print/JSON mode). Tab-completion offers ids with name + progress.
+- The source is left in place as an archive but marked `ARCHIVED` — hidden
+  from future resumes — and both `log.md`s record the fork. Plans with zero
+  pending tasks (finished loops) are never listed.
+- Resuming requires the current session to have no plan of its own (a fresh
+  `/new` session is the common case); the current session's own aborted plan
+can be resumed in place (no copy, no archive).
+
 ## Off-limits
 
 - **planning**: `./.ralphish/<session-id>/` is fully writable (the LLM drafts the
@@ -117,6 +158,8 @@ Ralph loop is supposed to protect you from.
 ./.ralphish/<session-id>/
   PLAN/            the plan (see above)
   index            alternate git index for snapshot commits
+  name             docker-style loop name, set at loop start (see above)
+  ARCHIVED         marker: this plan was resumed into another session
 ```
 
 Per-turn snapshots are committed to `refs/ralphish/<session-id>` using a
@@ -172,6 +215,7 @@ The canonical goal card (used verbatim as the reset summary and the per-turn
 system-prompt injection) is assembled by reading the plan dir — no parsing:
 
 ```
+## Loop          hungry-einstein · task 3/7
 ## Goal           <contents of goal.md>
 ## Context         <contents of context.md>
 ## Last transition <last line of log.md>
@@ -187,7 +231,8 @@ system-prompt injection) is assembled by reading the plan dir — no parsing:
 ```sh
 cd ralphish.ext
 npm install
-npx tsc --noEmit     # type-check (no emit)
+npx tsc --noEmit                             # type-check (no emit)
+node --experimental-strip-types test/resume.test.ts   # integration tests
 ```
 
 ralphish.ts is the whole extension; there is no build step. pi loads it
@@ -201,5 +246,6 @@ Runtime peers: `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
 
 ## Status
 
-Compiles clean (`tsc --noEmit`). Not yet exercised end-to-end inside a live pi
-session — see `RALPHISH-PLAN.md` §4 task 7 for the manual verification script.
+Compiles clean (`tsc --noEmit`); the resume flow, loop naming, footer status,
+and goal_update completion are covered by `test/resume.test.ts` (run against
+a mock ExtensionAPI). Not yet exercised end-to-end inside a live pi session.

@@ -20,6 +20,11 @@
  *   taskNN.skip.md    …after goal_update(skip)
  *   log.md            append-only audit trail (extension-maintained)
  *
+ * Siblings of PLAN/ in the session dir: `name` (docker-style loop name like
+ * "hungry-einstein", allocated at loop start, inherited across resumes) and
+ * `ARCHIVED` (marker: this plan was resumed into another session — it is
+ * hidden from /ralphish resume from then on).
+ *
  * There is NO plan parser and NO goal.md serializer. Task status is a filename
  * suffix; the current task is the lowest-numbered file matching `task\d+\.md`
  * with no `.{done,fail,skip}` suffix — derivable by anyone with `ls`, surviving
@@ -31,7 +36,11 @@
  *                             presses Enter to open it), discuss, draft PLAN/
  *   /ralphish approve        freeze the plan; start the loop (boundary reset)
  *   /ralphish reject         cancel planning; back to normal chat
+ *   /ralphish resume [id]    continue an earlier session's plan (picker, most
+ *                             recent first) — PLAN/ is copied into this session
  *   /ralphish abort          abort a running loop ("error out permanently")
+ *   footer status            "⟳ hungry-einstein · 3/7 · Fix the linker" while
+ *                            a loop runs (ctx.ui.setStatus); "✓ …" when done
  *   goal_update(status, note[, task])   mark a task done/fail/skip → reset
  *
  * OFF-LIMITS: in running mode the WHOLE ./.ralphish/<session>/ is off-limits to
@@ -86,6 +95,7 @@ interface TaskInfo {
 interface State {
 	mode: Mode;
 	goal: string; // cached goal.md body, for fallback strings
+	name: string; // docker-style loop name ("hungry-einstein"), "" before loop start
 	pendingReset: boolean; // fire a boundary reset on the next agent_settled
 	autoCompactions: number; // threshold compactions since last ralph reset
 	prevCommit: string | null; // head of the snapshot chain
@@ -118,6 +128,7 @@ const RALPH_MIDTASK_CONTINUE =
 let state: State = {
 	mode: "idle",
 	goal: "",
+	name: "",
 	pendingReset: false,
 	autoCompactions: 0,
 	prevCommit: null,
@@ -189,6 +200,7 @@ function restoreFromEntries(ctx: ExtensionContext): void {
 			state = {
 				mode: s.mode ?? "idle",
 				goal: s.goal ?? "",
+				name: s.name ?? "",
 				pendingReset: s.pendingReset ?? false,
 				autoCompactions: s.autoCompactions ?? 0,
 				prevCommit: s.prevCommit ?? null,
@@ -200,6 +212,7 @@ function restoreFromEntries(ctx: ExtensionContext): void {
 	state = {
 		mode: "idle",
 		goal: "",
+		name: "",
 		pendingReset: false,
 		autoCompactions: 0,
 		prevCommit: null,
@@ -246,13 +259,91 @@ async function appendLog(line: string): Promise<void> {
 	await fs.appendFile(logFile(), line + "\n", "utf8").catch(() => {});
 }
 
+// ---------------------------------------------------------------------------
+// Loop identity: docker-style names + footer status (ctx.ui.setStatus)
+// ---------------------------------------------------------------------------
+
+// Cosmetic identity for the human ("hungry-einstein"): loops become
+// recognizable in the resume picker, the footer, and conversation.
+const LOOP_ADJECTIVES = [
+	"admiring", "bold", "brave", "busy", "calm", "charming", "clever", "cosmic",
+	"cozy", "crisp", "curious", "dazzling", "dreamy", "eager", "elated",
+	"elegant", "fierce", "focused", "gallant", "gentle", "gleeful", "happy",
+	"hungry", "jolly", "keen", "lively", "lucid", "mellow", "merry", "modest",
+	"nostalgic", "patient", "pensive", "plucky", "quirky", "relaxed", "rugged",
+	"serene", "sharp", "sleepy", "steadfast", "stoic", "sunny", "tender",
+	"thoughtful", "tireless", "tranquil", "vigilant", "wily", "zany", "zealous",
+	"zen",
+];
+const LOOP_PERSONS = [
+	"archimedes", "babbage", "bardeen", "bartik", "bohr", "carson", "curie",
+	"darwin", "davinci", "dijkstra", "edison", "einstein", "elion", "euler",
+	"faraday", "fermi", "feynman", "franklin", "galileo", "galois", "gauss",
+	"goldwasser", "hamilton", "hawking", "heisenberg", "hopper", "hypatia",
+	"kepler", "kilby", "knuth", "liskov", "lovelace", "mccarthy",
+	"mcclintock", "meitner", "minsky", "newton", "noether", "noyce", "pascal",
+	"perlman", "ramanujan", "rosalind", "shockley", "tesla", "turing",
+	"wozniak", "yalow",
+];
+
+function generateLoopName(): string {
+	const pick = <T>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)];
+	return `${pick(LOOP_ADJECTIVES)}-${pick(LOOP_PERSONS)}`;
+}
+
+/** The loop name recorded in <dir>/name, or "" if there is none. */
+async function readLoopName(dir: string): Promise<string> {
+	const body = await fs.readFile(path.join(dir, "name"), "utf8").catch(() => "");
+	return body.split("\n")[0]?.trim() ?? "";
+}
+
+async function writeLoopName(dir: string, name: string): Promise<void> {
+	await fs.mkdir(dir, { recursive: true }).catch(() => {});
+	await fs.writeFile(path.join(dir, "name"), name + "\n", "utf8").catch(() => {});
+}
+
+/** A random name not already used by any loop under <ralphishRoot>. */
+async function allocateLoopName(ralphishRoot: string): Promise<string> {
+	const taken = new Set<string>();
+	const dirs = await fs.readdir(ralphishRoot, { withFileTypes: true }).catch(() => []);
+	for (const d of dirs) {
+		if (!d.isDirectory()) continue;
+		const n = await readLoopName(path.join(ralphishRoot, d.name));
+		if (n) taken.add(n);
+	}
+	for (let i = 0; i < 40; i++) {
+		const candidate = generateLoopName();
+		if (!taken.has(candidate)) return candidate;
+	}
+	return `${generateLoopName()}-${Date.now().toString(36)}`;
+}
+
+/**
+ * Footer status while a loop runs: "⟳ hungry-einstein · 3/7 · Fix the linker".
+ * No-op unless mode === "running"; safe to call speculatively.
+ */
+async function refreshLoopStatus(ctx: ExtensionContext): Promise<void> {
+	if (state.mode !== "running") return;
+	const name = state.name || (await readLoopName(sessionDir)) || "(unnamed)";
+	const tasks = await listTasks();
+	const current = currentTaskOf(tasks);
+	if (!current) {
+		ctx.ui.setStatus("ralphish", `⟳ ${name}`);
+		return;
+	}
+	const title = await taskTitle(current.path);
+	const short = title.length > 40 ? title.slice(0, 39) + "…" : title;
+	ctx.ui.setStatus("ralphish", `⟳ ${name} · ${current.num}/${tasks.length}${short ? ` · ${short}` : ""}`);
+}
+
 /** Compact goal card derived from the plan dir (per-turn injection + reset summary). */
 async function buildGoalCard(): Promise<string> {
-	const [goal, context, tasks, log] = await Promise.all([
+	const [goal, context, tasks, log, name] = await Promise.all([
 		fs.readFile(goalFile(), "utf8").catch(() => state.goal || "(no goal recorded)"),
 		fs.readFile(contextFile(), "utf8").catch(() => ""),
 		listTasks(),
 		fs.readFile(logFile(), "utf8").catch(() => ""),
+		readLoopName(sessionDir),
 	]);
 
 	const current = currentTaskOf(tasks);
@@ -263,6 +354,9 @@ async function buildGoalCard(): Promise<string> {
 	const remaining = tasks.map((t) => `- ${t.file}`).join("\n");
 
 	return [
+		"## Loop",
+		`${state.name || name || "(unnamed)"} · ${current ? `task ${current.num}/${tasks.length}` : `task ${tasks.length}/${tasks.length} — all complete`}`,
+		"",
 		"## Goal",
 		goal.trim() || "(no goal recorded)",
 		"",
@@ -282,6 +376,86 @@ async function buildGoalCard(): Promise<string> {
 		"Mark the current task done/fail/skip with goal_update(status, note[, task]).",
 		"The note is the git commit message for the snapshot.",
 	].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Resume: enumerate earlier plans, install one into this session
+// ---------------------------------------------------------------------------
+
+interface ResumablePlan {
+	sessionId: string; // dir name under ./.ralphish/
+	planPath: string; // absolute path to .../<id>/PLAN
+	name: string; // docker-style loop name, "" if none
+	goalTitle: string; // first non-empty line of goal.md, leading '#' stripped
+	pending: number; // count of taskNN.md
+	total: number; // pending + transitioned task files
+	lastActivity: number; // ms — max mtime across plan files and the PLAN dir
+}
+
+/**
+ * All plans under <ralphishRoot> that still have at least one pending task,
+ * most recent activity first. Renames preserve file mtimes but bump the PLAN
+ * dir mtime, so the dir itself is included in the activity scan.
+ */
+async function listResumablePlans(ralphishRoot: string): Promise<ResumablePlan[]> {
+	const dirs = await fs.readdir(ralphishRoot, { withFileTypes: true }).catch(() => []);
+	const out: ResumablePlan[] = [];
+	for (const d of dirs) {
+		if (!d.isDirectory()) continue;
+		const sessPath = path.join(ralphishRoot, d.name);
+		// Resumed elsewhere: the continuation session owns the loop now.
+		const archived = await fs.stat(path.join(sessPath, "ARCHIVED")).then(
+			() => true,
+			() => false,
+		);
+		if (archived) continue;
+		const planPath = path.join(sessPath, "PLAN");
+		const files = await fs.readdir(planPath).catch(() => [] as string[]);
+		if (files.length === 0) continue;
+		let pending = 0;
+		let total = 0;
+		let lastActivity = 0;
+		let goalTitle = "";
+		const name = await readLoopName(sessPath);
+		const dirStat = await fs.stat(planPath).catch(() => null);
+		if (dirStat) lastActivity = Math.max(lastActivity, dirStat.mtimeMs);
+		for (const f of files) {
+			const st = await fs.stat(path.join(planPath, f)).catch(() => null);
+			if (st) lastActivity = Math.max(lastActivity, st.mtimeMs);
+			if (PENDING_RE.test(f)) {
+				pending++;
+				total++;
+			} else if (SUFFIX_RE.test(f)) {
+				total++;
+			} else if (f === "goal.md") {
+				const body = await fs.readFile(path.join(planPath, f), "utf8").catch(() => "");
+				goalTitle = (body.split("\n").find((l) => l.trim()) ?? "").replace(/^#+\s*/, "").trim();
+			}
+		}
+		if (total === 0) continue; // no task files — not a loop
+		if (pending === 0) continue; // loop already complete — nothing to resume
+		out.push({
+			sessionId: d.name,
+			planPath,
+			name,
+			goalTitle: goalTitle || "(no goal.md)",
+			pending,
+			total,
+			lastActivity,
+		});
+	}
+	out.sort((a, b) => b.lastActivity - a.lastActivity);
+	return out;
+}
+
+/** Picker label for a plan. Unique per plan (contains the session id). */
+function resumeLabel(plan: ResumablePlan, currentSessionId: string): string {
+	const when = new Date(plan.lastActivity).toISOString().replace("T", " ").slice(0, 16);
+	const title = plan.goalTitle.length > 60 ? plan.goalTitle.slice(0, 57) + "…" : plan.goalTitle;
+	const bits = [plan.name || "(unnamed)", `${plan.pending}/${plan.total} pending`, when, title, plan.sessionId.slice(0, 8)];
+	if (plan.sessionId === currentSessionId) bits.push("(this session)");
+	else if (Date.now() - plan.lastActivity < 5 * 60_000) bits.push("(active elsewhere?)");
+	return bits.join(" · ");
 }
 
 /**
@@ -307,9 +481,10 @@ async function transitionTask(status: GoalStatus, note: string, taskNum?: number
 	}
 
 	const title = await taskTitle(target.path);
-	const dest = path.join(planDir(), `task${target.num}.${status}.md`);
+	const stem = target.file.replace(/\.md$/, ""); // preserve the LLM's stem (task01.md → task01.done.md)
+	const dest = path.join(planDir(), `${stem}.${status}.md`);
 	await fs.rename(target.path, dest);
-	await appendLog(`- ${new Date().toISOString()} task${target.num}${title ? ` (${title})` : ""} → ${status} — ${note}`);
+	await appendLog(`- ${new Date().toISOString()} ${stem}${title ? ` (${title})` : ""} → ${status} — ${note}`);
 
 	const after = await listTasks();
 	const next = currentTaskOf(after);
@@ -327,8 +502,9 @@ async function evaluatorMarks(markDone: number[], markFail: number[], reason: st
 		else if (markFail.includes(t.num)) st = "fail";
 		if (!st) continue;
 		const title = await taskTitle(t.path);
-		await fs.rename(t.path, path.join(planDir(), `task${t.num}.${st}.md`));
-		lines.push(`- ${new Date().toISOString()} task${t.num}${title ? ` (${title})` : ""} → ${st} — (evaluator) ${reason}`);
+		const stem = t.file.replace(/\.md$/, ""); // preserve the LLM's stem (task01.md → task01.done.md)
+		await fs.rename(t.path, path.join(planDir(), `${stem}.${st}.md`));
+		lines.push(`- ${new Date().toISOString()} ${stem}${title ? ` (${title})` : ""} → ${st} — (evaluator) ${reason}`);
 	}
 	if (lines.length) await appendLog(lines.join("\n"));
 }
@@ -427,6 +603,7 @@ export default function (pi: ExtensionAPI) {
 		setSessionDir(ctx);
 		void ensureGitIgnore(ctx);
 		restoreFromEntries(ctx);
+		void refreshLoopStatus(ctx); // restore the footer after a process restart
 	});
 
 	pi.on("session_shutdown", () => {
@@ -600,6 +777,7 @@ export default function (pi: ExtensionAPI) {
 					// re-entered duplicate goal_update doesn't double-arm the reset.
 					if (!state.pendingReset) state.pendingReset = true;
 					persist(pi);
+					await refreshLoopStatus(ctx);
 					return {
 						content: [
 							{ type: "text", text: `Task marked ${params.status}. Context will reset to task ${next}.` },
@@ -619,6 +797,8 @@ export default function (pi: ExtensionAPI) {
 					/* ignore */
 				}
 				if (ctx.hasUI) ctx.ui.notify("ralphish: loop complete", "info");
+				const doneCount = (await listTasks()).length;
+				ctx.ui.setStatus("ralphish", `✓ ${state.name || "(unnamed)"} · ${doneCount}/${doneCount} complete`);
 				return {
 					content: [
 						{ type: "text", text: `Task marked ${params.status}. All tasks complete — ralphish loop ended.` },
@@ -644,6 +824,27 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("ralphish", {
 		description: "Goal-driven Ralph loop with a planning workshop",
+		getArgumentCompletions: async (argumentPrefix: string) => {
+			const parts = argumentPrefix.split(/\s+/);
+			if (parts.length === 1) {
+				// subcommand completion
+				const subs = ["plan", "approve", "reject", "resume", "abort"].filter((s) => s.startsWith(parts[0] ?? ""));
+				return subs.length > 0 ? subs.map((s) => ({ value: s, label: s })) : null;
+			}
+			if (parts[0] === "resume" && sessionDir) {
+				// session-id completion, most recent first
+				const candidates = await listResumablePlans(path.dirname(sessionDir));
+				const items = candidates
+					.filter((c) => c.sessionId.startsWith(parts[1] ?? ""))
+					.map((c) => ({
+						value: c.sessionId,
+						label: c.name ? `${c.name} (${c.sessionId.slice(0, 8)})` : c.sessionId,
+						description: `${c.pending}/${c.total} pending · ${c.goalTitle.slice(0, 50)}`,
+					}));
+				return items.length > 0 ? items : null;
+			}
+			return null;
+		},
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			const space = trimmed.indexOf(" ");
@@ -721,11 +922,18 @@ export default function (pi: ExtensionAPI) {
 				state.mode = "running";
 				state.goal = goalBody.trim();
 				armedPlanPrompt = null; // kickoff has been sent (or discarded) by now
+				// Docker-style identity: a unique loop name, kept in <session>/name
+				// and inherited by a later /ralphish resume.
+				const loopName = await allocateLoopName(path.dirname(sessionDir));
+				await writeLoopName(sessionDir, loopName);
+				state.name = loopName;
 				// Capture the tree at loop start as the snapshot baseline.
 				await snapshot(pi, ctx, "loop commenced").catch(() => {});
 				state.lastResetCommit = state.prevCommit;
 				persist(pi);
-				ctx.ui.notify("Loop commenced.", "info");
+				await refreshLoopStatus(ctx);
+				const pendingCount = files.filter((f) => PENDING_RE.test(f)).length;
+				ctx.ui.notify(`Loop commenced: ${loopName} (${pendingCount} task${pendingCount === 1 ? "" : "s"}).`, "info");
 				triggerReset(ctx);
 				return;
 			}
@@ -750,6 +958,120 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
+			if (sub === "resume") {
+				if (state.mode === "running") {
+					ctx.ui.notify("A loop is already running in this session.", "warning");
+					return;
+				}
+				if (state.mode === "planning") {
+					ctx.ui.notify("A planning workshop is active — /ralphish approve or /ralphish reject first.", "warning");
+					return;
+				}
+				const candidates = await listResumablePlans(path.join(ctx.cwd, ".ralphish"));
+				if (candidates.length === 0) {
+					ctx.ui.notify(
+						"No resumable ralph loops under ./.ralphish/ (a plan needs goal.md and at least one pending task).",
+						"warning",
+					);
+					return;
+				}
+
+				let target: ResumablePlan | undefined;
+				if (rest) {
+					target = candidates.find((c) => c.sessionId === rest);
+					if (!target) {
+						ctx.ui.notify(
+							`No resumable loop for session "${rest}". Candidates (most recent first):\n` +
+								candidates.map((c) => `  ${c.sessionId}`).join("\n"),
+							"error",
+						);
+						return;
+					}
+				} else if (ctx.hasUI) {
+					const currentId = ctx.sessionManager.getSessionId();
+					const labels = candidates.map((c) => resumeLabel(c, currentId));
+					const choice = await ctx.ui.select("Resume which ralph loop?", labels);
+					if (!choice) return; // cancelled
+					target = candidates[labels.indexOf(choice)];
+					if (!target) return;
+				} else {
+					ctx.ui.notify(
+						"usage: /ralphish resume <session-id> — candidates (most recent first):\n" +
+							candidates.map((c) => `  ${c.sessionId}`).join("\n"),
+						"warning",
+					);
+					return;
+				}
+
+				try {
+					// Validate the source plan.
+					const goalBody = await fs.readFile(path.join(target.planPath, "goal.md"), "utf8").catch(() => "");
+					if (!goalBody.trim()) {
+						ctx.ui.notify(`Plan in ${target.planPath} has no goal.md (or it's empty) — cannot resume.`, "error");
+						return;
+					}
+					// A loop keeps its name across resumes; an unnamed draft gets a fresh one.
+					const srcSessionDir = path.dirname(target.planPath);
+					const ownPlan = path.resolve(srcSessionDir) === path.resolve(sessionDir);
+					let loopName = await readLoopName(srcSessionDir);
+					if (!loopName) loopName = await allocateLoopName(path.dirname(sessionDir));
+					// Install the plan into this session (copy — unless it already lives here).
+					const dst = planDir();
+					if (!ownPlan) {
+						const existing = await fs.readdir(dst).catch(() => [] as string[]);
+						if (existing.length > 0) {
+							ctx.ui.notify(
+								`${dst} already contains a plan. Resume into a fresh session (/new) or clear it first.`,
+								"error",
+							);
+							return;
+						}
+						await fs.mkdir(dst, { recursive: true });
+						await fs.cp(target.planPath, dst, { recursive: true });
+						// The continuation lives here now; the source stays as an archive,
+						// hidden from future resumes, with a note in both audit trails.
+						await fs
+							.writeFile(
+								path.join(srcSessionDir, "ARCHIVED"),
+								`- ${new Date().toISOString()} superseded by session ${ctx.sessionManager.getSessionId()} (resumed)\n`,
+								"utf8",
+							)
+							.catch(() => {});
+						await fs
+							.appendFile(
+								path.join(srcSessionDir, "PLAN", "log.md"),
+								`- ${new Date().toISOString()} loop resumed in session ${ctx.sessionManager.getSessionId()} — this copy is archived\n`,
+								"utf8",
+							)
+							.catch(() => {});
+					}
+					await writeLoopName(sessionDir, loopName);
+					await appendLog(
+						`- ${new Date().toISOString()} loop resumed in session ${ctx.sessionManager.getSessionId()} (from ${target.sessionId}) — ${target.pending} of ${target.total} tasks pending`,
+					);
+					// Same loop-entry state as approve, on a fresh snapshot chain.
+					state.mode = "running";
+					state.goal = goalBody.trim();
+					state.name = loopName;
+					state.pendingReset = false;
+					state.autoCompactions = 0;
+					state.prevCommit = null;
+					state.lastResetCommit = null;
+					await snapshot(pi, ctx, `loop resumed (from ${target.sessionId})`).catch(() => {});
+					state.lastResetCommit = state.prevCommit;
+					persist(pi);
+					await refreshLoopStatus(ctx);
+					ctx.ui.notify(
+						`Loop ${loopName} resumed from ${target.sessionId} — ${target.pending} task(s) pending.`,
+						"info",
+					);
+					triggerReset(ctx);
+				} catch (err) {
+					ctx.ui.notify(`resume failed: ${(err as Error).message}`, "error");
+				}
+				return;
+			}
+
 			if (sub === "abort") {
 				// Manual escape hatch for a running loop ("error out permanently").
 				if (state.mode !== "running") {
@@ -759,6 +1081,7 @@ export default function (pi: ExtensionAPI) {
 				state.mode = "idle";
 				state.pendingReset = false;
 				persist(pi);
+				ctx.ui.setStatus("ralphish", undefined); // free the footer
 				ctx.ui.notify("ralphish: loop aborted — auto-continue disabled.", "info");
 				return;
 			}
@@ -768,6 +1091,7 @@ export default function (pi: ExtensionAPI) {
 					"  /ralphish plan [topic]   arm a planning workshop (kickoff is prefilled; press Enter to start)\n" +
 					"  /ralphish approve        sign off the plan and start the loop\n" +
 					"  /ralphish reject         cancel planning, back to normal chat\n" +
+					"  /ralphish resume [id]    resume an earlier loop (picker, most recent first)\n" +
 					"  /ralphish abort          abort a running loop",
 				"warning",
 			);
@@ -940,6 +1264,7 @@ async function reconcileForEmergencyReset(
 
 		if (done.length || failed.length) {
 			await evaluatorMarks(done, failed, reason).catch(() => {});
+			await refreshLoopStatus(ctx);
 		}
 
 		// If the evaluator says we're stuck with no completions at all, end the
@@ -948,6 +1273,7 @@ async function reconcileForEmergencyReset(
 			state.mode = "idle";
 			state.pendingReset = false;
 			persist(pi);
+			ctx.ui.setStatus("ralphish", undefined);
 			if (ctx.hasUI) ctx.ui.notify("ralphish: evaluator reports stuck — loop ended.", "warning");
 		}
 
