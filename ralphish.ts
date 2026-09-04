@@ -190,6 +190,20 @@ function indexPath(): string {
 	return path.join(sessionDir, "index");
 }
 
+/**
+ * Remove the plan directory of a loop that has finished. Leftover task files
+ * from a completed loop would otherwise linger under ./.ralphish/<session>/PLAN/,
+ * so starting a fresh loop (plan/approve/resume) clears them for a clean slate.
+ * Best-effort: a missing dir is fine and any error is swallowed.
+ */
+async function clearPlanDir(): Promise<void> {
+	try {
+		await fs.rm(planDir(), { recursive: true, force: true });
+	} catch {
+		/* nothing to clean up — leave the session alone */
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Persistence (custom entries, excluded from LLM context — doc §4.2)
 // ---------------------------------------------------------------------------
@@ -1086,6 +1100,11 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("A loop is already running in this session.", "warning");
 					return;
 				}
+				await fs.mkdir(planDir(), { recursive: true });
+				// A loop completed earlier in this session can leave its finished
+				// task files behind; start planning on a clean slate so stale
+				// taskNN*.md files don't carry into the new loop.
+				await clearPlanDir();
 				await fs.mkdir(planDir(), { recursive: true });
 				state.mode = "planning";
 				state.goal = "";
