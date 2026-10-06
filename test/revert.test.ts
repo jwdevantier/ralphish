@@ -20,9 +20,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function main() {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ralphish-revert-"));
 	const ralphishRoot = path.join(cwd, ".ralphish");
-	const sess = "aaaaaaaa-bbbb-4bbb-8bbb-cccccccccccc";
-	const ref = `refs/ralphish/${sess}`;
-	const plan = path.join(ralphishRoot, sess, "PLAN");
+	const sess = "aaaaaaaa-bbbb-4bbb-8bbb-cccccccccccc"; // the session this test runs as
+	const loop = "wily-noether"; // loop name = dir name; its chain is loop-keyed
+	const ref = `refs/ralphish/${loop}`;
+	const plan = path.join(ralphishRoot, loop, "PLAN");
 
 	// --- a REAL git repo, so the chain and the restore are real ---------------
 	process.env.GIT_AUTHOR_NAME = process.env.GIT_AUTHOR_EMAIL = "ralphish-test";
@@ -38,7 +39,7 @@ async function main() {
 	await mk("task01.md", "# First\n");
 	await mk("task02.md", "# Second\n");
 	await mk("task03.md", "# Third\n");
-	await fs.writeFile(path.join(ralphishRoot, sess, "name"), "wily-noether\n", "utf8");
+	await fs.writeFile(path.join(ralphishRoot, loop, "session-id"), sess + "\n", "utf8");
 
 	// --- mock ExtensionAPI (exec is REAL git) -----------------------------------
 	const execCalls: string[][] = [];
@@ -126,7 +127,7 @@ async function main() {
 		};
 
 	// --- 1. build a loop and drive it to completion -----------------------------
-	await command!.handler(`resume ${sess}`, ctx);
+	await command!.handler(`resume ${loop}`, ctx);
 	assert.ok((await logSubjects()).includes("loop: resumed from aaaaaaaa"), "chain root committed");
 
 	// task 1: a.txt appears
@@ -215,7 +216,7 @@ async function main() {
 			setStatus: (key: string, text: string | undefined) => statuses.push({ key, text }),
 			select: async (title: string, options: string[]) => {
 				assert.match(title, /one-way/, "picker title warns it is one-way");
-				assert.ok(options.length >= 3, "picker lists the chain (incl. predecessors if any)");
+				assert.ok(options.length >= 3, "picker lists the loop's chain");
 				assert.match(options[0]!, /↩|⟳|▶|✓|·/, "labels carry event icons");
 				const pick = options.find((o) => o.includes("task one done"));
 				assert.ok(pick, "task-one commit listed");
@@ -255,8 +256,9 @@ async function main() {
 	const filtered = (await command!.getArgumentCompletions?.(`revert ${taskOneSha.slice(0, 6)}`)) as Array<{ value: string }>;
 	assert.equal(filtered?.length, 1, "sha-prefix filter narrows to the target");
 
-	// --- 6. no chain in a fresh session ---------------------------------------------
-	await command!.handler("abort", ctx); // back to idle before switching sessions
+	// --- 6. no loop in a fresh session ------------------------------------------------
+	// A brand-new session: session_start restores no state → no loop → revert
+	// has nothing to do.
 	const ctxFresh = mkCtx({
 		sessionManager: {
 			getSessionId: () => "99999999-9999-4999-8999-999999999999",
@@ -264,8 +266,9 @@ async function main() {
 			getBranch: () => [],
 		},
 	});
+	await handlers.get("session_start")!({}, ctxFresh);
 	await command!.handler("revert", ctxFresh);
-	assert.ok(nots().some((m) => m.includes("No snapshot chain")), "no chain → nothing to revert");
+	assert.ok(nots().some((m) => m.includes("No loop in this session")), "no loop → nothing to revert");
 
 	console.log("ALL REVERT TESTS PASSED");
 }

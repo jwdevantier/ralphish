@@ -1,9 +1,11 @@
 /**
- * Integration test for /ralphish resume, loop naming, the footer status,
- * and the event-based snapshot chain (compaction chapter marks, emergency
- * ordering, event-tagged commit messages).
- * Runs the real ralphish.ts factory against a mock ExtensionAPI and a
- * fixture .ralphish/ tree in a temp dir.
+ * Integration tests for loop-name storage: /ralphish plan claims a named dir
+ * (the loop name IS the folder id), /ralphish approve runs it, /ralphish
+ * resume re-points a session at the loop's dir (no copy, no archive), the
+ * footer status tracks it, and the snapshot chain lives on
+ * refs/ralphish/<loop-name> — one continuous chain per loop, adopted across
+ * resumes. Runs the real ralphish.ts factory against a mock ExtensionAPI and
+ * a fixture .ralphish/ tree in a temp dir.
  *
  *   node --experimental-strip-types test/resume.test.ts
  */
@@ -19,51 +21,63 @@ async function main() {
 	const ralphishRoot = path.join(cwd, ".ralphish");
 
 	// --- fixtures -------------------------------------------------------------
-	const mk = async (sess: string, files: Record<string, string>) => {
-		const dir = path.join(ralphishRoot, sess, "PLAN");
+	// Loop dirs are named by the loop name; session-id records the last session.
+	const mk = async (loopName: string, files: Record<string, string>, sessionId = "") => {
+		const dir = path.join(ralphishRoot, loopName, "PLAN");
 		await fs.mkdir(dir, { recursive: true });
 		for (const [name, body] of Object.entries(files)) {
 			await fs.writeFile(path.join(dir, name), body, "utf8");
 		}
+		if (sessionId) {
+			await fs.writeFile(path.join(ralphishRoot, loopName, "session-id"), sessionId + "\n", "utf8");
+		}
 	};
 
-	// recent loop: 1 of 2 pending (this is the one we resume)
-	await mk("11111111-aaaa-4aaa-8aaa-111111111111", {
-		"goal.md": "# Fix the build\n\nMake CI green.\n",
-		"task01.done.md": "# Fix typo\ndone stuff\n",
-		"task02.md": "# Fix the linker\nmore stuff\n",
-	});
-	await fs.writeFile(path.join(ralphishRoot, "11111111-aaaa-4aaa-8aaa-111111111111", "name"), "hungry-einstein\n", "utf8");
+	// recent loop: 1 of 2 pending (this is the one we resume first)
+	await mk(
+		"hungry-einstein",
+		{
+			"goal.md": "# Fix the build\n\nMake CI green.\n",
+			"task01.done.md": "# Fix typo\ndone stuff\n",
+			"task02.md": "# Fix the linker\nmore stuff\n",
+		},
+		"11111111-aaaa-4aaa-8aaa-111111111111",
+	);
 	// older loop: 1 of 1 pending
-	await mk("22222222-bbbb-4bbb-8bbb-222222222222", {
-		"goal.md": "Write the docs\n",
-		"task01.md": "# README\n",
-	});
-	await fs.writeFile(path.join(ralphishRoot, "22222222-bbbb-4bbb-8bbb-222222222222", "name"), "nostalgic-turing\n", "utf8");
+	await mk(
+		"nostalgic-turing",
+		{
+			"goal.md": "Write the docs\n",
+			"task01.md": "# README\n",
+		},
+		"22222222-bbbb-4bbb-8bbb-222222222222",
+	);
 	// complete loop: nothing pending — must not be listed
-	await mk("33333333-cccc-4ccc-8ccc-333333333333", {
+	await mk("done-euler", {
 		"goal.md": "Done deal\n",
 		"task01.done.md": "# All\n",
 	});
 	// junk dir: no PLAN
-	await fs.mkdir(path.join(ralphishRoot, "44444444-dddd-4ddd-8ddd-444444444444"), { recursive: true });
-	// archived loop: pending tasks, but resumed elsewhere — must not be listed
-	await mk("77777777-gggg-4ggg-8ggg-777777777777", {
-		"goal.md": "Stale\n",
-		"task01.md": "# Stale task\n",
-	});
-	await fs.writeFile(path.join(ralphishRoot, "77777777-gggg-4ggg-8ggg-777777777777", "name"), "sleepy-tesla\n", "utf8");
-	await fs.writeFile(path.join(ralphishRoot, "77777777-gggg-4ggg-8ggg-777777777777", "ARCHIVED"), "- archived\n", "utf8");
-	// current session dir: empty (no PLAN yet)
-	await fs.mkdir(path.join(ralphishRoot, "55555555-eeee-4eee-8eee-555555555555"), { recursive: true });
+	await fs.mkdir(path.join(ralphishRoot, "junk-dir"), { recursive: true });
+	// legacy archived loop: pending tasks, but ARCHIVED (old-layout marker) — hidden
+	await mk(
+		"stale-tesla",
+		{
+			"goal.md": "Stale\n",
+			"task01.md": "# Stale task\n",
+		},
+		"77777777-gggg-4ggg-8ggg-777777777777",
+	);
+	await fs.writeFile(path.join(ralphishRoot, "stale-tesla", "ARCHIVED"), "- archived\n", "utf8");
 
 	// make the "docs" loop clearly older (files AND dir — dir mtime is the
 	// rename signal, so the scan includes it)
 	const old = new Date(Date.now() - 6 * 60 * 60 * 1000);
-	const plan2222 = path.join(ralphishRoot, "22222222-bbbb-4bbb-8bbb-222222222222", "PLAN");
-	await fs.utimes(path.join(plan2222, "goal.md"), old, old);
-	await fs.utimes(path.join(plan2222, "task01.md"), old, old);
-	await fs.utimes(plan2222, old, old);
+	const planNostalgic = path.join(ralphishRoot, "nostalgic-turing", "PLAN");
+	await fs.utimes(path.join(planNostalgic, "goal.md"), old, old);
+	await fs.utimes(path.join(planNostalgic, "task01.md"), old, old);
+	await fs.utimes(planNostalgic, old, old); // PLAN dir mtime is part of the activity scan
+	await fs.utimes(path.join(ralphishRoot, "nostalgic-turing"), old, old); // and the session-id sibling
 
 	// --- mock ExtensionAPI ------------------------------------------------------
 	const execCalls: string[][] = [];
@@ -102,6 +116,8 @@ async function main() {
 		sendUserMessage: async (text: string) => {
 			sentMessages.push(text);
 		},
+		// everything returns "deadbeef\n": chainHead's 40-hex check rejects it,
+		// so resume starts a fresh chain (no crash).
 		exec: async (_cmd: string, args: string[]) => {
 			execCalls.push(args.map(String));
 			return { code: 0, stdout: "deadbeef\n", stderr: "", killed: false };
@@ -115,9 +131,11 @@ async function main() {
 
 	// commit messages written to the snapshot chain so far, in order
 	const commitMessages = () =>
-		execCalls
-			.filter((a) => a[0] === "commit-tree")
-			.map((a) => String(a[a.indexOf("-m") + 1]));
+		execCalls.filter((a) => a[0] === "commit-tree").map((a) => String(a[a.indexOf("-m") + 1]));
+	// refs the chain writes have touched
+	const refsTouched = () => execCalls.filter((a) => a[0] === "update-ref").map((a) => String(a[1]));
+	// last persisted ralphish-state
+	const lastState = () => entries.filter((e) => e.type === "ralphish-state").at(-1)?.data as Record<string, unknown>;
 
 	const ui = {
 		notify: (message: string, type = "info") => notifications.push({ message, type }),
@@ -136,69 +154,62 @@ async function main() {
 		compact: () => {},
 	} as never;
 
-	// fire session_start so the module resolves sessionDir (pi always does this)
+	// fire session_start so the module restores state + resolves sessionDir
+	// (pi always does this). Fresh session: no state entries → no loop.
 	await handlers.get("session_start")!({}, ctx);
 
-	// --- 1. completions: ordering most-recent-first, archived/complete/junk out --
+	// --- 1. completions: loop names, most-recent-first, junk/complete/ARCHIVED out --
 	const completions = (await command!.getArgumentCompletions?.("resume ")) as Array<{
 		value: string;
 		label: string;
 		description: string;
 	}>;
-	assert.ok(Array.isArray(completions), "resume completions returned");
+	assert.ok(Array.isArray(completions), "resume completions returned (no loop in this session yet)");
 	assert.deepEqual(
 		completions.map((c) => c.value),
-		["11111111-aaaa-4aaa-8aaa-111111111111", "22222222-bbbb-4bbb-8bbb-222222222222"],
-		"candidates: most recent first; complete, junk, and ARCHIVED excluded",
+		["hungry-einstein", "nostalgic-turing"],
+		"candidates by loop name, most recent first; complete, junk, and ARCHIVED excluded",
 	);
-	assert.match(completions[0]!.label, /hungry-einstein/, "label leads with the loop name");
+	assert.equal(completions[0]!.label, "hungry-einstein", "completion value IS the loop name");
 
 	// subcommand completion
 	const subs = (await command!.getArgumentCompletions?.("re")) as Array<{ value: string }>;
 	assert.deepEqual(subs.map((s) => s.value), ["reject", "resume", "revert"], "subcommand completion");
 
-	// --- 2. resume by session id (print mode: direct, no picker) ---------------
-	await command!.handler("resume 11111111-aaaa-4aaa-8aaa-111111111111", ctx);
+	// --- 2. resume by loop name (print mode: direct, no picker) ------------------
+	await command!.handler("resume hungry-einstein", ctx);
 
-	const dstPlan = path.join(ralphishRoot, "55555555-eeee-4eee-8eee-555555555555", "PLAN");
-	const copied = await fs.readdir(dstPlan);
-	assert.ok(copied.includes("goal.md"), "goal.md copied");
-	assert.ok(copied.includes("task02.md"), "pending task copied");
-	assert.ok(copied.includes("task01.done.md"), "done task copied (audit trail)");
-	const log = await fs.readFile(path.join(dstPlan, "log.md"), "utf8");
-	assert.match(log, /loop resumed in session 55555555.*\(from 11111111-aaaa-4aaa-8aaa-111111111111\) — 1 of 2 tasks pending/);
-
-	// loop name inherited, source archived
-	const dstName = await fs.readFile(path.join(ralphishRoot, "55555555-eeee-4eee-8eee-555555555555", "name"), "utf8");
-	assert.equal(dstName.trim(), "hungry-einstein", "loop keeps its name across resumes");
-	await assert.rejects(
-		fs.readFile(path.join(ralphishRoot, "77777777-gggg-4ggg-8ggg-777777777777", "ARCHIVED")),
-		{ name: "ENOENT" },
-	).catch(() => {}); // (7777 already archived by the fixture; just a sanity no-op)
+	// re-point: the session now runs the loop's own dir — no copy, no archive
+	const loopDir = path.join(ralphishRoot, "hungry-einstein");
+	assert.equal(
+		(await fs.readFile(path.join(loopDir, "session-id"), "utf8")).trim(),
+		"55555555-eeee-4eee-8eee-555555555555",
+		"session-id file now points at this session",
+	);
 	assert.ok(
-		await fs.stat(path.join(ralphishRoot, "11111111-aaaa-4aaa-8aaa-111111111111", "ARCHIVED")).then(
-			() => true,
-			() => false,
-		),
-		"source session marked ARCHIVED",
+		await fs.stat(path.join(loopDir, "ARCHIVED")).then(() => false, () => true),
+		"no ARCHIVED marker is written anymore",
 	);
-	const srcLog = await fs.readFile(
-		path.join(ralphishRoot, "11111111-aaaa-4aaa-8aaa-111111111111", "PLAN", "log.md"),
-		"utf8",
+	const log = await fs.readFile(path.join(loopDir, "PLAN", "log.md"), "utf8");
+	assert.match(
+		log,
+		/loop resumed in session 55555555.*\(from 11111111-aaaa-4aaa-8aaa-111111111111\) — 1 of 2 tasks pending/,
 	);
-	assert.match(srcLog, /this copy is archived/, "source log records the fork");
-	const srcFiles = await fs.readdir(path.join(ralphishRoot, "11111111-aaaa-4aaa-8aaa-111111111111", "PLAN"));
-	assert.ok(srcFiles.includes("task02.md"), "source plan files untouched");
+
+	// the chain is loop-keyed, and resume adopts its head via rev-parse
+	assert.ok(
+		refsTouched().includes("refs/ralphish/hungry-einstein"),
+		"snapshot chain is keyed by loop name",
+	);
+	assert.ok(
+		execCalls.some((a) => a[0] === "rev-parse" && a[1] === "refs/ralphish/hungry-einstein"),
+		"resume adopts the chain head via rev-parse",
+	);
 
 	// state persisted as running with the resumed goal + name
-	const stateEntry = entries.filter((e) => e.type === "ralphish-state").at(-1)?.data as {
-		mode: string;
-		goal: string;
-		name: string;
-	};
-	assert.equal(stateEntry.mode, "running");
-	assert.equal(stateEntry.goal, "# Fix the build\n\nMake CI green.");
-	assert.equal(stateEntry.name, "hungry-einstein");
+	assert.equal(lastState().mode, "running");
+	assert.equal(lastState().goal, "# Fix the build\n\nMake CI green.");
+	assert.equal(lastState().name, "hungry-einstein");
 
 	// footer status: live task progress
 	const live = statuses.filter((s) => s.text !== undefined).at(-1);
@@ -206,66 +217,66 @@ async function main() {
 	assert.equal(live!.key, "ralphish");
 	assert.match(live!.text!, /^⟳ hungry-einstein · 2\/2 · Fix the linker$/, "footer shows name + task/total + title");
 
-	// notify mentions the name
+	// notify mentions the name and the previous session
 	assert.ok(
 		notifications.some((n) => n.message.includes("hungry-einstein") && n.message.includes("11111111-aaaa")),
 		"resumed notification names the loop",
 	);
-	assert.ok(commitMessages().includes("loop: resumed from 11111111"), "resume root commit is event-tagged");
+	assert.ok(commitMessages().includes("loop: resumed from 11111111"), "resume commit is event-tagged");
 
 	// --- 3. guards --------------------------------------------------------------
-	// now running: resume must refuse
-	await command!.handler("resume 22222222-bbbb-4bbb-8bbb-222222222222", ctx);
-	assert.ok(
-		notifications.some((n) => n.message.includes("already running")),
-		"resume refused while running",
-	);
+	await command!.handler("resume nostalgic-turing", ctx);
+	assert.ok(notifications.some((n) => n.message.includes("already running")), "resume refused while running");
 
-	// --- 4. unknown id ----------------------------------------------------------
-	// reset module state to idle via abort; abort also frees the footer
+	// --- 4. abort, unknown name, unique-prefix match, re-point -------------------
 	await command!.handler("abort", ctx);
 	assert.ok(statuses.some((s) => s.text === undefined), "abort clears the footer status");
 	assert.ok(commitMessages().includes("loop: aborted"), "abort commits a chapter mark");
+
 	await command!.handler("resume deadbeef-0000", ctx);
 	assert.ok(
-		notifications.some((n) => n.message.includes('No resumable loop for session "deadbeef-0000"')),
-		"unknown id error lists candidates",
-	);
-	// the archived source (1111) must no longer be offered; the forked copy in
-	// this session (log.md written seconds ago) is now the most recent
-	const afterArchive = (await command!.getArgumentCompletions?.("resume ")) as Array<{ value: string }>;
-	assert.deepEqual(
-		afterArchive.map((c) => c.value),
-		["55555555-eeee-4eee-8eee-555555555555", "22222222-bbbb-4bbb-8bbb-222222222222"],
-		"archived source hidden from completions; own plan listed first (most recent)",
+		notifications.some((n) => n.message.includes('No resumable loop named "deadbeef-0000"')),
+		"unknown name error lists candidates",
 	);
 
-	// --- 5. refuse to clobber an existing local plan -----------------------------
-	// current session HAS a plan (from step 2) with pending tasks and mode is idle.
-	// Trying to resume a DIFFERENT loop must refuse — without archiving it.
-	await command!.handler("resume 22222222-bbbb-4bbb-8bbb-222222222222", ctx);
+	// unique prefix matches; this RE-POINTS the same session from hungry-einstein
+	// to nostalgic-turing — allowed now (no clobber check)
+	notifications.length = 0;
+	await command!.handler("resume nostal", ctx);
 	assert.ok(
-		notifications.some((n) => n.message.includes("already contains a plan")),
-		"refuses to clobber existing plan",
+		notifications.some((n) => n.message.includes("nostalgic-turing")),
+		"unique prefix resumes the loop",
+	);
+	assert.equal(
+		(await fs.readFile(path.join(ralphishRoot, "nostalgic-turing", "session-id"), "utf8")).trim(),
+		"55555555-eeee-4eee-8eee-555555555555",
+		"re-pointed session id written",
 	);
 	assert.ok(
-		await fs.stat(path.join(ralphishRoot, "22222222-bbbb-4bbb-8bbb-222222222222", "ARCHIVED")).then(
-			() => false,
-			() => true,
-		),
-		"refused resume does not archive the target",
+		(await fs.readdir(path.join(ralphishRoot, "hungry-einstein", "PLAN"))).includes("task02.md"),
+		"the previous loop is left intact (no archive, no copy)",
+	);
+	// the abandoned loop is still resumable
+	const again = (await command!.getArgumentCompletions?.("resume ")) as Array<{ value: string }>;
+	assert.ok(again.some((c) => c.value === "hungry-einstein"), "abandoned loop still listed");
+	assert.equal(again.map((c) => c.value)[0], "nostalgic-turing", "re-pointed loop is most recent");
+
+	// --- 5. resume the loop this session already ran ------------------------------
+	await command!.handler("abort", ctx);
+	notifications.length = 0;
+	await command!.handler("resume nostalgic-turing", ctx);
+	assert.ok(
+		notifications.some((n) => n.message.includes("nostalgic-turing") && n.message.includes("55555555")),
+		"resuming the loop this session already ran works (no copy)",
+	);
+	const logAfter = await fs.readFile(path.join(ralphishRoot, "nostalgic-turing", "PLAN", "log.md"), "utf8");
+	assert.match(
+		logAfter,
+		/loop resumed in session 55555555.*\(from 55555555-eeee-4eee-8eee-555555555555\)/,
+		"log records the previous session",
 	);
 
-	// --- 6. resume own session's plan (source == destination, no copy) -----------
-	await command!.handler("resume 55555555-eeee-4eee-8eee-555555555555", ctx);
-	assert.ok(
-		notifications.some((n) => n.message.includes("hungry-einstein") && n.message.includes("55555555")),
-		"resuming own session's plan works (no copy, name kept)",
-	);
-	const logAfter = await fs.readFile(path.join(dstPlan, "log.md"), "utf8");
-	assert.match(logAfter, /loop resumed in session 55555555.*\(from 55555555-eeee-4eee-8eee-555555555555\)/);
-
-	// --- 7. picker path (hasUI) --------------------------------------------------
+	// --- 6. picker path (hasUI) ---------------------------------------------------
 	const ctx2 = {
 		cwd,
 		mode: "tui",
@@ -275,7 +286,7 @@ async function main() {
 			setStatus: (key: string, text: string | undefined) => statuses.push({ key, text }),
 			select: async (_title: string, options: string[]) => {
 				assert.ok(options.length >= 2, "picker lists candidates");
-				assert.match(options[0]!, /hungry-einstein/, "most recent (this session's fork) listed first");
+				assert.match(options[0]!, /nostalgic-turing/, "most recent listed first");
 				const pick = options.find((o) => o.includes("nostalgic-turing"));
 				assert.ok(pick, "nostalgic-turing listed");
 				return pick;
@@ -288,55 +299,57 @@ async function main() {
 		},
 		compact: () => {},
 	} as never;
-	await command!.handler("abort", ctx2); // make sure idle
+	await command!.handler("abort", ctx2); // make sure idle (module state is shared)
+	notifications.length = 0;
 	await command!.handler("resume", ctx2);
 	assert.ok(
 		notifications.some((n) => n.message.includes("Loop nostalgic-turing resumed")),
 		"picker resume works and names the loop",
 	);
-	const dst2 = path.join(ralphishRoot, "66666666-ffff-4fff-8fff-666666666666", "PLAN");
-	assert.ok((await fs.readdir(dst2)).includes("task01.md"), "plan copied into new session");
 	assert.equal(
-		(await fs.readFile(path.join(ralphishRoot, "66666666-ffff-4fff-8fff-666666666666", "name"), "utf8")).trim(),
-		"nostalgic-turing",
-		"name copied to the new session",
+		(await fs.readFile(path.join(ralphishRoot, "nostalgic-turing", "session-id"), "utf8")).trim(),
+		"66666666-ffff-4fff-8fff-666666666666",
+		"session-id now points at the resuming session",
 	);
-	assert.ok(
-		await fs.stat(path.join(ralphishRoot, "22222222-bbbb-4bbb-8bbb-222222222222", "ARCHIVED")).then(
-			() => true,
-			() => false,
-		),
-		"picker resume archives the source",
+	await assert.rejects(
+		fs.readFile(path.join(ralphishRoot, "nostalgic-turing", "name"), "utf8"),
+		{ code: "ENOENT" },
+		"no name file in the loop dir",
 	);
 	const live2 = statuses.filter((s) => s.text !== undefined).at(-1);
 	assert.match(live2!.text!, /^⟳ nostalgic-turing · 1\/1 · README$/, "footer updated for the resumed loop");
-	assert.ok(commitMessages().includes("loop: resumed from 22222222"), "picker resume commits its root");
+	assert.ok(commitMessages().includes("loop: resumed from 55555555"), "resume commit records the previous session");
 
-	// --- 8. goal_update completes the loop ----------------------------------------
+	// --- 7. goal_update completes the loop ----------------------------------------
 	const result = (await tool!.execute("id1", { status: "done", note: "all done" }, undefined, undefined, ctx2)) as {
 		content: Array<{ type: string; text: string }>;
 		terminate?: boolean;
 	};
 	assert.match(result.content[0]!.text, /All tasks complete/, "goal_update reports completion");
 	assert.equal(result.terminate, true, "completion terminates the run");
-	assert.ok((await fs.readdir(dst2)).includes("task01.done.md"), "task renamed to .done.md");
-	const stateAfter = entries.filter((e) => e.type === "ralphish-state").at(-1)?.data as { mode: string };
-	assert.equal(stateAfter.mode, "idle", "mode back to idle after completion");
+	assert.ok(
+		(await fs.readdir(path.join(ralphishRoot, "nostalgic-turing", "PLAN"))).includes("task01.done.md"),
+		"task renamed to .done.md in the loop's own dir",
+	);
+	assert.equal(lastState().mode, "idle", "mode back to idle after completion");
 	assert.ok(sentMessages.some((m) => m.includes("Ralph loop complete")), "completion message sent");
 	const tombstone = statuses.filter((s) => s.text !== undefined).at(-1);
 	assert.match(tombstone!.text!, /^✓ nostalgic-turing · 1\/1 complete$/, "footer tombstone on completion");
 	assert.ok(commitMessages().includes("loop: complete"), "completion commits a chapter mark");
 
-	// --- 9. event-based snapshot chain -------------------------------------------
-	// A loop with two pending tasks, resumed in its own session, then driven
-	// through a task transition and the compaction ladder to the emergency
-	// tier — verifying the event-tagged commits and the armed-snapshot ordering.
-	await mk("88888888-hhhh-4hhh-8hhh-888888888888", {
-		"goal.md": "# Two tasks\n",
-		"task01.md": "# First\n",
-		"task02.md": "# Second\n",
-	});
-	await fs.writeFile(path.join(ralphishRoot, "88888888-hhhh-4hhh-8hhh-888888888888", "name"), "eager-curie\n", "utf8");
+	// --- 8. event-based snapshot chain ---------------------------------------------
+	// A loop with two pending tasks, resumed in a session, then driven through a
+	// task transition and the compaction ladder to the emergency tier — verifying
+	// the event-tagged commits and the armed-snapshot ordering on the loop's chain.
+	await mk(
+		"eager-curie",
+		{
+			"goal.md": "# Two tasks\n",
+			"task01.md": "# First\n",
+			"task02.md": "# Second\n",
+		},
+		"88888888-hhhh-4hhh-8hhh-888888888888",
+	);
 	const ctx3 = {
 		cwd,
 		mode: "tui",
@@ -353,8 +366,9 @@ async function main() {
 		},
 		compact: () => {},
 	} as never;
-	await command!.handler("resume 88888888-hhhh-4hhh-8hhh-888888888888", ctx3);
-	assert.ok(commitMessages().includes("loop: resumed from 88888888"), "own-session resume commits its root");
+	await command!.handler("resume eager-curie", ctx3);
+	assert.ok(commitMessages().includes("loop: resumed from 88888888"), "resume commits its root");
+	assert.ok(refsTouched().includes("refs/ralphish/eager-curie"), "the loop's chain is loop-keyed");
 
 	// task transition: event-tagged milestone carrying the note
 	const r9 = (await tool!.execute("id2", { status: "done", note: "first one done" }, undefined, undefined, ctx3)) as {
@@ -364,10 +378,10 @@ async function main() {
 	assert.match(r9.content[0]!.text, /Task marked done/, "transition reports the mark");
 	assert.equal(r9.terminate, true, "transition terminates the run (reset follows)");
 	assert.ok(commitMessages().includes("task/done: first one done"), "transition commit is event-tagged");
-	const plan8888 = path.join(ralphishRoot, "88888888-hhhh-4hhh-8hhh-888888888888", "PLAN");
-	const files8888 = await fs.readdir(plan8888);
-	assert.ok(files8888.includes("task01.done.md"), "task01 renamed with stem preserved");
-	assert.ok(files8888.includes("task02.md"), "task02 still pending");
+	const planEager = path.join(ralphishRoot, "eager-curie", "PLAN");
+	const filesEager = await fs.readdir(planEager);
+	assert.ok(filesEager.includes("task01.done.md"), "task01 renamed with stem preserved");
+	assert.ok(filesEager.includes("task02.md"), "task02 still pending");
 
 	// compaction ladder: chapter marks, counter to the emergency tier, armed ordering
 	const beforeCompact = handlers.get("session_before_compact")!;
@@ -403,8 +417,7 @@ async function main() {
 		ctx3,
 	);
 	assert.equal(sentMessages.length, sentBefore + 1, "emergency reset sends a continuation");
-	const st9 = entries.filter((e) => e.type === "ralphish-state").at(-1)?.data as { autoCompactions: number };
-	assert.equal(st9.autoCompactions, 0, "ralph reset zeroes the compaction counter");
+	assert.equal((lastState() as { autoCompactions: number }).autoCompactions, 0, "ralph reset zeroes the compaction counter");
 
 	// manual /compact mid-loop is a chapter mark too
 	const rMan = await beforeCompact({ reason: "manual", preparation: prep }, ctx3);
@@ -421,7 +434,84 @@ async function main() {
 	await command!.handler("abort", ctx3);
 	assert.equal(commitMessages().at(-1), "loop: aborted", "abort commits the final chapter mark");
 
-	console.log("ALL RESUME/NAMING/STATUS/SNAPSHOT-EVENT TESTS PASSED");
+	// --- 9. plan → approve: the name is claimed at plan ----------------------------
+	// back in session 5555 (module state is shared; idle after the abort above)
+	const random = Math.random;
+
+	// collision: force the generator onto a name whose dir already exists.
+	// Math.random() → 0 picks the first adjective + first person every time, so
+	// the 40 retries exhaust and the timestamped fallback kicks in.
+	await fs.mkdir(path.join(ralphishRoot, "admiring-archimedes"), { recursive: true });
+	Math.random = () => 0;
+	await command!.handler("plan", ctx);
+	Math.random = random;
+	const claimed = lastState().name as string;
+	assert.ok(claimed.startsWith("admiring-archimedes-"), "collision falls back to a timestamped name");
+	assert.equal(
+		(await fs.readFile(path.join(ralphishRoot, claimed, "session-id"), "utf8")).trim(),
+		"55555555-eeee-4eee-8eee-555555555555",
+		"claimed dir has a session-id file recording the planning session",
+	);
+	assert.equal(
+		(await fs.readdir(path.join(ralphishRoot, claimed, "PLAN"))).length,
+		0,
+		"fresh claim is an empty PLAN (nothing to clean)",
+	);
+	assert.equal(lastState().mode, "planning");
+
+	// reject with nothing drafted removes the claimed dir
+	notifications.length = 0;
+	await command!.handler("reject", ctx);
+	await assert.rejects(
+		fs.stat(path.join(ralphishRoot, claimed)),
+		{ code: "ENOENT" },
+		"empty claimed dir removed on reject",
+	);
+	assert.equal(lastState().mode, "idle");
+	assert.equal(lastState().name, "", "state drops the name of the removed dir");
+	assert.ok(
+		notifications.some((n) => n.message.includes("empty loop dir was removed")),
+		"reject reports the cleanup",
+	);
+
+	// plan → draft → approve: a normal claim runs the loop
+	Math.random = () => 0.25; // deterministic pick, no fixture collision
+	await command!.handler("plan", ctx);
+	Math.random = random;
+	const loop2 = lastState().name as string;
+	assert.match(loop2, /^[a-z]+-[a-z]+$/, "normal claim is a plain docker-style name");
+	const plan2 = path.join(ralphishRoot, loop2, "PLAN");
+	await fs.writeFile(path.join(plan2, "goal.md"), "# Ship it\n", "utf8");
+	await fs.writeFile(path.join(plan2, "task01.md"), "# Do the thing\n", "utf8");
+
+	notifications.length = 0;
+	await command!.handler("approve", ctx);
+	assert.equal(lastState().mode, "running");
+	assert.equal(lastState().name, loop2, "approve keeps the name claimed at plan");
+	assert.equal(
+		(await fs.readFile(path.join(ralphishRoot, loop2, "session-id"), "utf8")).trim(),
+		"55555555-eeee-4eee-8eee-555555555555",
+		"session-id file current at approve",
+	);
+	assert.ok(
+		notifications.some((n) => n.message.includes(`Loop commenced: ${loop2}`)),
+		"approve names the claimed loop",
+	);
+	assert.ok(commitMessages().includes("loop: commenced"), "loop start is a chapter mark");
+	assert.ok(refsTouched().includes(`refs/ralphish/${loop2}`), "chain for a fresh loop is loop-keyed");
+	const live3 = statuses.filter((s) => s.text !== undefined).at(-1);
+	assert.match(live3!.text!, new RegExp(`^⟳ ${loop2} · 1/1 · Do the thing$`), "footer shows the new loop");
+
+	// plan while running is refused; the loop is not disturbed
+	notifications.length = 0;
+	await command!.handler("plan", ctx);
+	assert.ok(notifications.some((n) => n.message.includes("already running")), "plan refused while running");
+	assert.equal(lastState().name, loop2, "no second dir claimed");
+
+	await command!.handler("abort", ctx);
+	assert.equal(lastState().mode, "idle");
+
+	console.log("ALL LOOP-NAME-STORAGE / RESUME / STATUS / SNAPSHOT-EVENT TESTS PASSED");
 }
 
 main().catch((err) => {

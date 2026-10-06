@@ -10,7 +10,7 @@
  * context. So Ctrl-C → ask a question → "continue" just works.
  *
  * THE FILESYSTEM IS THE STATE. The plan is a directory of files under
- * ./.ralphish/<session>/PLAN/:
+ * ./.ralphish/<loop-name>/PLAN/:
  *
  *   goal.md           over-arching goal (prose; frozen at approve)
  *   context.md        project summary / non-functional requirements (prose)
@@ -20,10 +20,11 @@
  *   taskNN.skip.md    …after goal_update(skip)
  *   log.md            append-only audit trail (extension-maintained)
  *
- * Siblings of PLAN/ in the session dir: `name` (docker-style loop name like
- * "hungry-einstein", allocated at loop start, inherited across resumes) and
- * `ARCHIVED` (marker: this plan was resumed into another session — it is
- * hidden from /ralphish resume from then on).
+ * The loop name *is* the dir name (docker-style like "hungry-einstein",
+ * claimed at /ralphish plan — the mkdir is the uniqueness check). Sibling of
+ * PLAN/ in the loop dir: `session-id` (the pi session that is / last was
+ * running the loop; rewritten when it is resumed elsewhere). There is no
+ * `name` file and no `ARCHIVED` marker: one dir per loop, for its whole life.
  *
  * There is NO plan parser and NO goal.md serializer. Task status is a filename
  * suffix; the current task is the lowest-numbered file matching `task\d+\.md`
@@ -36,8 +37,8 @@
  *                             presses Enter to open it), discuss, draft PLAN/
  *   /ralphish approve        freeze the plan; start the loop (boundary reset)
  *   /ralphish reject         cancel planning; back to normal chat
- *   /ralphish resume [id]    continue an earlier session's plan (picker, most
- *                             recent first) — PLAN/ is copied into this session
+ *   /ralphish resume [name]  continue an earlier loop (picker, most recent
+ *                             first) — this session takes over its dir
  *   /ralphish revert [sha]    one-way revert to an event snapshot (picker):
  *                             restore the code tree, re-arm tasks transitioned
  *                             after it, drop the later chain commits, re-enter
@@ -47,15 +48,16 @@
  *                            a loop runs (ctx.ui.setStatus); "✓ …" when done
  *   goal_update(status, note[, task])   mark a task done/fail/skip → reset
  *
- * OFF-LIMITS: in running mode the WHOLE ./.ralphish/<session>/ is off-limits to
+ * OFF-LIMITS: in running mode the WHOLE ./.ralphish/<loop>/ is off-limits to
  * the LLM's mutating tools (write, edit, bash referencing the dir). read/ls/
  * grep/find stay allowed so the agent can inspect the plan after a reset.
  * During planning the dir is fully writable. goal_update is an extension-
  * internal rename, not a tool-guarded op, so it is unaffected.
  *
- * Ground truth (the whole ./.ralphish/<session>/) is NEVER directly writable by
+ * Ground truth (the whole ./.ralphish/<loop>/) is NEVER directly writable by
  * the LLM in running mode — only goal_update (and approve) change it. The
- * snapshot chain (refs/ralphish/<session>) records one commit per major
+ * snapshot chain (refs/ralphish/<loop-name> — one continuous chain per loop,
+ * adopted across resumes) records one commit per major
  * event (task transitions, compactions, loop lifecycle) without touching the
  * user's index, HEAD, or branch (see RALPHISH-DESIGN-COMMIT-REVAMP.md).
  *
@@ -100,7 +102,7 @@ interface TaskInfo {
 interface State {
 	mode: Mode;
 	goal: string; // cached goal.md body, for fallback strings
-	name: string; // docker-style loop name ("hungry-einstein"), "" before loop start
+	name: string; // loop name = .ralphish/ dir name ("hungry-einstein"); claimed at plan, "" while this session has no loop
 	pendingReset: boolean; // fire a boundary reset on the next agent_settled
 	autoCompactions: number; // threshold compactions since last ralph reset
 	prevCommit: string | null; // head of the snapshot chain
@@ -139,16 +141,21 @@ let state: State = {
 	prevCommit: null,
 	lastResetCommit: null,
 };
-let sessionDir = ""; // resolved at session_start / first command use
+let sessionDir = ""; // .ralphish/<loop name>, derived from state.name ("" while this session has no loop)
 let repoCwd = ""; // ctx.cwd, resolved alongside sessionDir (git for completions)
 // Kickoff prompt armed by /ralphish plan (TUI prefill). Transient UI state —
 // used by /ralphish reject to clear the editor if it still holds, unedited,
 // the armed kickoff. Not part of the persisted State.
 let armedPlanPrompt: string | null = null;
 
+/**
+ * Resolve this session's loop dir: .ralphish/<state.name>. Empty while the
+ * session has no loop of its own (fresh session, or none claimed yet).
+ * Call again after changing state.name (plan, resume, reject).
+ */
 function setSessionDir(ctx: ExtensionContext): void {
 	repoCwd = ctx.cwd;
-	sessionDir = path.join(ctx.cwd, ".ralphish", ctx.sessionManager.getSessionId());
+	sessionDir = state.name ? path.join(ctx.cwd, ".ralphish", state.name) : "";
 }
 
 // Best-effort: make the repo ignore ralphish state dirs so neither the
@@ -188,20 +195,6 @@ function logFile(): string {
 }
 function indexPath(): string {
 	return path.join(sessionDir, "index");
-}
-
-/**
- * Remove the plan directory of a loop that has finished. Leftover task files
- * from a completed loop would otherwise linger under ./.ralphish/<session>/PLAN/,
- * so starting a fresh loop (plan/approve/resume) clears them for a clean slate.
- * Best-effort: a missing dir is fine and any error is swallowed.
- */
-async function clearPlanDir(): Promise<void> {
-	try {
-		await fs.rm(planDir(), { recursive: true, force: true });
-	} catch {
-		/* nothing to clean up — leave the session alone */
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -312,31 +305,43 @@ function generateLoopName(): string {
 	return `${pick(LOOP_ADJECTIVES)}-${pick(LOOP_PERSONS)}`;
 }
 
-/** The loop name recorded in <dir>/name, or "" if there is none. */
-async function readLoopName(dir: string): Promise<string> {
-	const body = await fs.readFile(path.join(dir, "name"), "utf8").catch(() => "");
+/**
+ * The session-id file records the pi session that is / last was running the
+ * loop. "Last" is deliberate: resume re-points, it does not lock.
+ */
+async function readSessionId(dir: string): Promise<string> {
+	const body = await fs.readFile(path.join(dir, "session-id"), "utf8").catch(() => "");
 	return body.split("\n")[0]?.trim() ?? "";
 }
 
-async function writeLoopName(dir: string, name: string): Promise<void> {
+async function writeSessionId(dir: string, sessionId: string): Promise<void> {
 	await fs.mkdir(dir, { recursive: true }).catch(() => {});
-	await fs.writeFile(path.join(dir, "name"), name + "\n", "utf8").catch(() => {});
+	await fs.writeFile(path.join(dir, "session-id"), sessionId + "\n", "utf8").catch(() => {});
 }
 
-/** A random name not already used by any loop under <ralphishRoot>. */
-async function allocateLoopName(ralphishRoot: string): Promise<string> {
-	const taken = new Set<string>();
-	const dirs = await fs.readdir(ralphishRoot, { withFileTypes: true }).catch(() => []);
-	for (const d of dirs) {
-		if (!d.isDirectory()) continue;
-		const n = await readLoopName(path.join(ralphishRoot, d.name));
-		if (n) taken.add(n);
-	}
+/**
+ * Claim a unique loop name by *creating* its dir: generate a docker-style
+ * name, mkdir .ralphish/<name>; on EEXIST (a collision) generate and retry.
+ * The mkdir is the collision check — no check-then-act race even with two pi
+ * processes in the same repo. Returns the claimed name; .ralphish/<name> is
+ * left in place (empty — the caller adds PLAN/ and the session-id file).
+ */
+async function claimLoopName(ralphishRoot: string): Promise<string> {
+	await fs.mkdir(ralphishRoot, { recursive: true });
 	for (let i = 0; i < 40; i++) {
 		const candidate = generateLoopName();
-		if (!taken.has(candidate)) return candidate;
+		try {
+			await fs.mkdir(path.join(ralphishRoot, candidate));
+			return candidate;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
 	}
-	return `${generateLoopName()}-${Date.now().toString(36)}`;
+	// Every candidate collided (astronomically unlikely). Timestamped
+	// fallback; if even that loses the race, fail loudly.
+	const fallback = `${generateLoopName()}-${Date.now().toString(36)}`;
+	await fs.mkdir(path.join(ralphishRoot, fallback)); // throws on EEXIST
+	return fallback;
 }
 
 /**
@@ -345,7 +350,7 @@ async function allocateLoopName(ralphishRoot: string): Promise<string> {
  */
 async function refreshLoopStatus(ctx: ExtensionContext): Promise<void> {
 	if (state.mode !== "running") return;
-	const name = state.name || (await readLoopName(sessionDir)) || "(unnamed)";
+	const name = state.name || "(unnamed)";
 	const tasks = await listTasks();
 	const current = currentTaskOf(tasks);
 	if (!current) {
@@ -359,12 +364,11 @@ async function refreshLoopStatus(ctx: ExtensionContext): Promise<void> {
 
 /** Compact goal card derived from the plan dir (per-turn injection + reset summary). */
 async function buildGoalCard(): Promise<string> {
-	const [goal, context, tasks, log, name] = await Promise.all([
+	const [goal, context, tasks, log] = await Promise.all([
 		fs.readFile(goalFile(), "utf8").catch(() => state.goal || "(no goal recorded)"),
 		fs.readFile(contextFile(), "utf8").catch(() => ""),
 		listTasks(),
 		fs.readFile(logFile(), "utf8").catch(() => ""),
-		readLoopName(sessionDir),
 	]);
 
 	const current = currentTaskOf(tasks);
@@ -376,7 +380,7 @@ async function buildGoalCard(): Promise<string> {
 
 	return [
 		"## Loop",
-		`${state.name || name || "(unnamed)"} · ${current ? `task ${current.num}/${tasks.length}` : `task ${tasks.length}/${tasks.length} — all complete`}`,
+		`${state.name || "(unnamed)"} · ${current ? `task ${current.num}/${tasks.length}` : `task ${tasks.length}/${tasks.length} — all complete`}`,
 		"",
 		"## Goal",
 		goal.trim() || "(no goal recorded)",
@@ -404,9 +408,9 @@ async function buildGoalCard(): Promise<string> {
 // ---------------------------------------------------------------------------
 
 interface ResumablePlan {
-	sessionId: string; // dir name under ./.ralphish/
-	planPath: string; // absolute path to .../<id>/PLAN
-	name: string; // docker-style loop name, "" if none
+	loopName: string; // dir name under ./.ralphish/ — the loop name itself
+	planPath: string; // absolute path to .../<loop-name>/PLAN
+	sessionId: string; // from the session-id file; "" if absent (last session that ran it)
 	goalTitle: string; // first non-empty line of goal.md, leading '#' stripped
 	pending: number; // count of taskNN.md
 	total: number; // pending + transitioned task files
@@ -424,7 +428,7 @@ async function listResumablePlans(ralphishRoot: string): Promise<ResumablePlan[]
 	for (const d of dirs) {
 		if (!d.isDirectory()) continue;
 		const sessPath = path.join(ralphishRoot, d.name);
-		// Resumed elsewhere: the continuation session owns the loop now.
+		// Legacy archives from the pre-loop-name layout stay hidden.
 		const archived = await fs.stat(path.join(sessPath, "ARCHIVED")).then(
 			() => true,
 			() => false,
@@ -437,7 +441,7 @@ async function listResumablePlans(ralphishRoot: string): Promise<ResumablePlan[]
 		let total = 0;
 		let lastActivity = 0;
 		let goalTitle = "";
-		const name = await readLoopName(sessPath);
+		const sessionId = await readSessionId(sessPath);
 		const dirStat = await fs.stat(planPath).catch(() => null);
 		if (dirStat) lastActivity = Math.max(lastActivity, dirStat.mtimeMs);
 		for (const f of files) {
@@ -456,9 +460,9 @@ async function listResumablePlans(ralphishRoot: string): Promise<ResumablePlan[]
 		if (total === 0) continue; // no task files — not a loop
 		if (pending === 0) continue; // loop already complete — nothing to resume
 		out.push({
-			sessionId: d.name,
+			loopName: d.name,
 			planPath,
-			name,
+			sessionId,
 			goalTitle: goalTitle || "(no goal.md)",
 			pending,
 			total,
@@ -469,11 +473,11 @@ async function listResumablePlans(ralphishRoot: string): Promise<ResumablePlan[]
 	return out;
 }
 
-/** Picker label for a plan. Unique per plan (contains the session id). */
+/** Picker label for a plan. Unique per plan (the loop name leads). */
 function resumeLabel(plan: ResumablePlan, currentSessionId: string): string {
 	const when = new Date(plan.lastActivity).toISOString().replace("T", " ").slice(0, 16);
 	const title = plan.goalTitle.length > 60 ? plan.goalTitle.slice(0, 57) + "…" : plan.goalTitle;
-	const bits = [plan.name || "(unnamed)", `${plan.pending}/${plan.total} pending`, when, title, plan.sessionId.slice(0, 8)];
+	const bits = [plan.loopName, `${plan.pending}/${plan.total} pending`, when, title];
 	if (plan.sessionId === currentSessionId) bits.push("(this session)");
 	else if (Date.now() - plan.lastActivity < 5 * 60_000) bits.push("(active elsewhere?)");
 	return bits.join(" · ");
@@ -531,8 +535,9 @@ async function evaluatorMarks(markDone: number[], markFail: number[], reason: st
 }
 
 // ---------------------------------------------------------------------------
-// Git snapshot chain — one commit per major event on refs/ralphish/<id>.
-// Event table and rationale: RALPHISH-DESIGN-COMMIT-REVAMP.md.
+// Git snapshot chain — one commit per major event on
+// refs/ralphish/<loop-name>: one continuous chain per loop, adopted across
+// resumes. Event table and rationale: RALPHISH-DESIGN-COMMIT-REVAMP.md.
 // ---------------------------------------------------------------------------
 
 async function gitExecCwd(pi: ExtensionAPI, cwd: string, args: string[]): Promise<string> {
@@ -549,7 +554,7 @@ async function gitExec(pi: ExtensionAPI, ctx: ExtensionContext, args: string[]):
 
 async function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, message: string): Promise<void> {
 	if (!sessionDir) return;
-	const ref = `refs/ralphish/${ctx.sessionManager.getSessionId()}`;
+	const ref = `refs/ralphish/${path.basename(sessionDir)}`;
 	const prevIndex = process.env.GIT_INDEX_FILE;
 	process.env.GIT_INDEX_FILE = indexPath();
 	try {
@@ -564,6 +569,13 @@ async function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, message: string
 	}
 }
 
+/** The head commit of the loop's snapshot chain, or null if it has none yet. */
+async function chainHead(pi: ExtensionAPI, ctx: ExtensionContext, loopName: string): Promise<string | null> {
+	const out = await gitExec(pi, ctx, ["rev-parse", `refs/ralphish/${loopName}`]).catch(() => "");
+	const sha = out.trim();
+	return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+}
+
 // ---------------------------------------------------------------------------
 // /ralphish revert — one-way rewind of the loop to an event snapshot.
 // Design: RALPHISH-DESIGN-COMMIT-REVAMP.md ("revert" section).
@@ -575,11 +587,6 @@ interface ChainCommit {
 	date: string; // committer date, ISO 8601 (second precision, %cI)
 	message: string;
 }
-
-// Chain roots of resumed loops: `loop: resumed from <id8>` (event format) and
-// the legacy `loop resumed (from <full-id>)`. Used to walk back through the
-// loop's lineage across sessions.
-const RESUME_ROOT_RE = /^loop:? resumed (?:from |\(from )([0-9a-f-]{8,36})/;
 
 // log.md transition lines (goal_update and evaluator alike):
 //   - <ISO> task01 (Title) → done — note
@@ -605,41 +612,24 @@ function revertLabel(c: ChainCommit): string {
 }
 
 /**
- * The loop's snapshot lineage, most recent first: this session's chain, then
- * any predecessor chains reached through resume-root commits. Legacy/unknown
- * messages are included (neutral icon). Read-only — safe for completions.
+ * The loop's snapshot history, most recent first. One ref per loop
+ * (refs/ralphish/<loop-name>), continuous across resumes — no lineage walk.
+ * Legacy/unknown messages are included (neutral icon). Read-only — safe for
+ * completions.
  */
-async function listChainCommits(pi: ExtensionAPI, cwd: string, sessionId: string): Promise<ChainCommit[]> {
+async function listChainCommits(pi: ExtensionAPI, cwd: string, loopName: string): Promise<ChainCommit[]> {
+	let log: string;
+	try {
+		log = await gitExecCwd(pi, cwd, ["log", "--format=%H%x1f%cI%x1f%s", "--max-count=1000", `refs/ralphish/${loopName}`]);
+	} catch {
+		return []; // no chain for this loop
+	}
 	const out: ChainCommit[] = [];
-	const seen = new Set<string>([sessionId]);
-	let current = sessionId;
-	for (let depth = 0; depth < 10; depth++) {
-		let log: string;
-		try {
-			log = await gitExecCwd(pi, cwd, ["log", "--format=%H%x1f%cI%x1f%s", "--max-count=200", `refs/ralphish/${current}`]);
-		} catch {
-			break; // no chain for this session — stop walking
-		}
-		let root = "";
-		for (const line of log.split("\n")) {
-			if (!line.trim()) continue;
-			const [sha, date, ...rest] = line.split("\x1f");
-			if (!sha || !date) continue;
-			const message = rest.join("\x1f");
-			out.push({ sha, sha8: sha.slice(0, 8), date, message });
-			root = message;
-		}
-		// The root of this chain may point at the predecessor session.
-		const m = root.match(RESUME_ROOT_RE);
-		if (!m) break;
-		let pred = m[1] ?? "";
-		if (pred.length < 36) {
-			const dirs = await fs.readdir(path.join(cwd, ".ralphish"), { withFileTypes: true }).catch(() => []);
-			pred = dirs.find((d) => d.isDirectory() && d.name.startsWith(pred))?.name ?? "";
-		}
-		if (!pred || seen.has(pred)) break;
-		seen.add(pred);
-		current = pred;
+	for (const line of log.split("\n")) {
+		if (!line.trim()) continue;
+		const [sha, date, ...rest] = line.split("\x1f");
+		if (!sha || !date) continue;
+		out.push({ sha, sha8: sha.slice(0, 8), date, message: rest.join("\x1f") });
 	}
 	return out;
 }
@@ -819,9 +809,10 @@ export default function (pi: ExtensionAPI) {
 	// --- lifecycle: reconstruct durable state ---------------------------------
 
 	pi.on("session_start", (_event, ctx) => {
+		// state.name must be restored before the loop dir is derived from it.
+		restoreFromEntries(ctx);
 		setSessionDir(ctx);
 		void ensureGitIgnore(ctx);
-		restoreFromEntries(ctx);
 		void refreshLoopStatus(ctx); // restore the footer after a process restart
 	});
 
@@ -858,31 +849,33 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// --- off-limits guard: the whole ./.ralphish/<session>/ is ground truth -----
+	// --- off-limits guard: the whole ./.ralphish/<loop>/ is ground truth -----
 
 	pi.on("tool_call", (event, ctx) => {
 		if (state.mode !== "running") return; // planning: the dir is writable
+		if (!sessionDir) return; // no loop in this session yet
 
 		const root = path.resolve(ctx.cwd, sessionDir);
-		const rel = path.relative(ctx.cwd, sessionDir); // e.g. ".ralphish/<id>"
+		const rel = path.relative(ctx.cwd, sessionDir); // e.g. ".ralphish/<loop-name>"
 		const under = (p: string): boolean => {
 			if (!p) return false;
 			const r = path.resolve(ctx.cwd, p);
 			return r === root || r.startsWith(root + path.sep);
 		};
 
+		const reason = "./.ralphish/<loop>/ is off-limits while a ralph loop is running; use goal_update";
 		if (isToolCallEventType("write", event) && under(event.input.path)) {
-			return { block: true, reason: "./.ralphish/<session>/ is off-limits while a ralph loop is running; use goal_update" };
+			return { block: true, reason };
 		}
 		if (isToolCallEventType("edit", event) && under(event.input.path)) {
-			return { block: true, reason: "./.ralphish/<session>/ is off-limits while a ralph loop is running; use goal_update" };
+			return { block: true, reason };
 		}
 		if (isToolCallEventType("bash", event)) {
 			const cmd = event.input.command ?? "";
-			// Block bash that references the session dir (mutating or not — the
+			// Block bash that references the loop dir (mutating or not — the
 			// agent can inspect the plan with the read/ls/grep/find tools).
 			if (cmd.includes(sessionDir) || cmd.includes(rel)) {
-				return { block: true, reason: "./.ralphish/<session>/ is off-limits while a ralph loop is running; use goal_update" };
+				return { block: true, reason };
 			}
 		}
 	});
@@ -892,7 +885,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (event.customInstructions === RESET_INSTRUCTIONS) {
 			const card = await buildGoalCard().catch(
-				() => `## Goal\n${state.goal || "(unknown)"}\n\n## Current task\n(see ./.ralphish/<session>/PLAN)`,
+				() => `## Goal\n${state.goal || "(unknown)"}\n\n## Current task\n(see the ralphish plan dir)`,
 			);
 			return {
 				compaction: {
@@ -1062,14 +1055,15 @@ export default function (pi: ExtensionAPI) {
 				);
 				return subs.length > 0 ? subs.map((s) => ({ value: s, label: s })) : null;
 			}
-			if (parts[0] === "resume" && sessionDir) {
-				// session-id completion, most recent first
-				const candidates = await listResumablePlans(path.dirname(sessionDir));
+			if (parts[0] === "resume" && repoCwd) {
+				// loop-name completion, most recent first. repoCwd (not
+				// sessionDir) so a fresh session with no loop still completes.
+				const candidates = await listResumablePlans(path.join(repoCwd, ".ralphish"));
 				const items = candidates
-					.filter((c) => c.sessionId.startsWith(parts[1] ?? ""))
+					.filter((c) => c.loopName.startsWith(parts[1] ?? ""))
 					.map((c) => ({
-						value: c.sessionId,
-						label: c.name ? `${c.name} (${c.sessionId.slice(0, 8)})` : c.sessionId,
+						value: c.loopName,
+						label: c.loopName,
 						description: `${c.pending}/${c.total} pending · ${c.goalTitle.slice(0, 50)}`,
 					}));
 				return items.length > 0 ? items : null;
@@ -1100,12 +1094,19 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("A loop is already running in this session.", "warning");
 					return;
 				}
+				if (state.mode === "planning") {
+					ctx.ui.notify("A planning workshop is already active — /ralphish approve or /ralphish reject first.", "warning");
+					return;
+				}
+				// Claim the loop's home: the generated name *is* the dir id, so
+				// two loops can never share a directory — and a fresh claim is
+				// by definition clean, so there is no stale state to clear.
+				const ralphishRoot = path.join(ctx.cwd, ".ralphish");
+				const loopName = await claimLoopName(ralphishRoot);
+				sessionDir = path.join(ralphishRoot, loopName);
 				await fs.mkdir(planDir(), { recursive: true });
-				// A loop completed earlier in this session can leave its finished
-				// task files behind; start planning on a clean slate so stale
-				// taskNN*.md files don't carry into the new loop.
-				await clearPlanDir();
-				await fs.mkdir(planDir(), { recursive: true });
+				await writeSessionId(sessionDir, ctx.sessionManager.getSessionId());
+				state.name = loopName;
 				state.mode = "planning";
 				state.goal = "";
 				persist(pi);
@@ -1167,21 +1168,25 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("Plan has no pending tasks. Create taskNN.md files under # Tasks.", "error");
 					return;
 				}
+				if (!state.name) {
+					// Planning state restored from before loop-name storage: the
+					// loop dir can't be resolved by name — start over.
+					ctx.ui.notify("Planning state predates loop-name storage — start over with /ralphish plan.", "error");
+					return;
+				}
 				state.mode = "running";
 				state.goal = goalBody.trim();
 				armedPlanPrompt = null; // kickoff has been sent (or discarded) by now
-				// Docker-style identity: a unique loop name, kept in <session>/name
-				// and inherited by a later /ralphish resume.
-				const loopName = await allocateLoopName(path.dirname(sessionDir));
-				await writeLoopName(sessionDir, loopName);
-				state.name = loopName;
+				// The loop name is the dir id, claimed at /ralphish plan; keep
+				// the session-id file current (in practice a no-op).
+				await writeSessionId(sessionDir, ctx.sessionManager.getSessionId());
 				// Capture the tree at loop start as the snapshot baseline.
 				await snapshot(pi, ctx, "loop: commenced").catch(() => {});
 				state.lastResetCommit = state.prevCommit;
 				persist(pi);
 				await refreshLoopStatus(ctx);
 				const pendingCount = files.filter((f) => PENDING_RE.test(f)).length;
-				ctx.ui.notify(`Loop commenced: ${loopName} (${pendingCount} task${pendingCount === 1 ? "" : "s"}).`, "info");
+				ctx.ui.notify(`Loop commenced: ${state.name} (${pendingCount} task${pendingCount === 1 ? "" : "s"}).`, "info");
 				triggerReset(ctx);
 				return;
 			}
@@ -1191,7 +1196,25 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("Nothing to reject — run /ralphish plan first.", "warning");
 					return;
 				}
+				// A workshop that never drafted anything leaves only an empty
+				// named dir — remove it so plan/reject churn doesn't accumulate.
+				// Drafted plans stay in place, resumable as before.
+				let cleaned = false;
+				if (sessionDir) {
+					try {
+						if ((await fs.readdir(planDir())).length === 0) {
+							await fs.rm(sessionDir, { recursive: true, force: true });
+							cleaned = true;
+						}
+					} catch {
+						/* dir already gone */
+					}
+				}
 				state.mode = "idle";
+				if (cleaned) {
+					state.name = ""; // the loop dir no longer exists
+					state.goal = "";
+				}
 				persist(pi);
 				// If the armed kickoff is still sitting unedited in the editor, clear it.
 				if (armedPlanPrompt !== null && ctx.mode === "tui") {
@@ -1202,7 +1225,12 @@ export default function (pi: ExtensionAPI) {
 					}
 					armedPlanPrompt = null;
 				}
-				ctx.ui.notify("Planning cancelled. Back to normal chat (plan files left in place).", "info");
+				ctx.ui.notify(
+					cleaned
+						? "Planning cancelled — the empty loop dir was removed."
+						: "Planning cancelled. Back to normal chat (plan files left in place).",
+					"info",
+				);
 				return;
 			}
 
@@ -1226,11 +1254,17 @@ export default function (pi: ExtensionAPI) {
 
 				let target: ResumablePlan | undefined;
 				if (rest) {
-					target = candidates.find((c) => c.sessionId === rest);
+					// The user-facing id is the loop name: exact match first,
+					// then a unique prefix.
+					target = candidates.find((c) => c.loopName === rest);
+					if (!target) {
+						const prefix = candidates.filter((c) => c.loopName.startsWith(rest));
+						if (prefix.length === 1) target = prefix[0];
+					}
 					if (!target) {
 						ctx.ui.notify(
-							`No resumable loop for session "${rest}". Candidates (most recent first):\n` +
-								candidates.map((c) => `  ${c.sessionId}`).join("\n"),
+							`No resumable loop named "${rest}". Candidates (most recent first):\n` +
+								candidates.map((c) => `  ${c.loopName}`).join("\n"),
 							"error",
 						);
 						return;
@@ -1244,73 +1278,50 @@ export default function (pi: ExtensionAPI) {
 					if (!target) return;
 				} else {
 					ctx.ui.notify(
-						"usage: /ralphish resume <session-id> — candidates (most recent first):\n" +
-							candidates.map((c) => `  ${c.sessionId}`).join("\n"),
+						"usage: /ralphish resume <loop-name> — candidates (most recent first):\n" +
+							candidates.map((c) => `  ${c.loopName}`).join("\n"),
 						"warning",
 					);
 					return;
 				}
 
 				try {
-					// Validate the source plan.
+					// Validate the plan.
 					const goalBody = await fs.readFile(path.join(target.planPath, "goal.md"), "utf8").catch(() => "");
 					if (!goalBody.trim()) {
 						ctx.ui.notify(`Plan in ${target.planPath} has no goal.md (or it's empty) — cannot resume.`, "error");
 						return;
 					}
-					// A loop keeps its name across resumes; an unnamed draft gets a fresh one.
-					const srcSessionDir = path.dirname(target.planPath);
-					const ownPlan = path.resolve(srcSessionDir) === path.resolve(sessionDir);
-					let loopName = await readLoopName(srcSessionDir);
-					if (!loopName) loopName = await allocateLoopName(path.dirname(sessionDir));
-					// Install the plan into this session (copy — unless it already lives here).
-					const dst = planDir();
-					if (!ownPlan) {
-						const existing = await fs.readdir(dst).catch(() => [] as string[]);
-						if (existing.length > 0) {
-							ctx.ui.notify(
-								`${dst} already contains a plan. Resume into a fresh session (/new) or clear it first.`,
-								"error",
-							);
-							return;
-						}
-						await fs.mkdir(dst, { recursive: true });
-						await fs.cp(target.planPath, dst, { recursive: true });
-						// The continuation lives here now; the source stays as an archive,
-						// hidden from future resumes, with a note in both audit trails.
-						await fs
-							.writeFile(
-								path.join(srcSessionDir, "ARCHIVED"),
-								`- ${new Date().toISOString()} superseded by session ${ctx.sessionManager.getSessionId()} (resumed)\n`,
-								"utf8",
-							)
-							.catch(() => {});
-						await fs
-							.appendFile(
-								path.join(srcSessionDir, "PLAN", "log.md"),
-								`- ${new Date().toISOString()} loop resumed in session ${ctx.sessionManager.getSessionId()} — this copy is archived\n`,
-								"utf8",
-							)
-							.catch(() => {});
-					}
-					await writeLoopName(sessionDir, loopName);
+					// Re-point this session at the loop's home dir: the plan is
+					// not copied, and there is no source archive — the loop
+					// keeps its one dir for its whole life.
+					const loopDir = path.dirname(target.planPath);
+					const prevSessionId = await readSessionId(loopDir);
+					state.name = target.loopName;
+					setSessionDir(ctx);
+					await writeSessionId(loopDir, ctx.sessionManager.getSessionId());
 					await appendLog(
-						`- ${new Date().toISOString()} loop resumed in session ${ctx.sessionManager.getSessionId()} (from ${target.sessionId}) — ${target.pending} of ${target.total} tasks pending`,
+						`- ${new Date().toISOString()} loop resumed in session ${ctx.sessionManager.getSessionId()}${prevSessionId ? ` (from ${prevSessionId})` : ""} — ${target.pending} of ${target.total} tasks pending`,
 					);
-					// Same loop-entry state as approve, on a fresh snapshot chain.
+					// Same loop-entry state as approve; the snapshot chain is the
+					// loop's one chain (refs/ralphish/<loop-name>) — adopt its
+					// head so this session appends after the last one.
 					state.mode = "running";
 					state.goal = goalBody.trim();
-					state.name = loopName;
 					state.pendingReset = false;
 					state.autoCompactions = 0;
-					state.prevCommit = null;
+					state.prevCommit = await chainHead(pi, ctx, state.name);
 					state.lastResetCommit = null;
-					await snapshot(pi, ctx, `loop: resumed from ${target.sessionId.slice(0, 8)}`).catch(() => {});
+					await snapshot(
+						pi,
+						ctx,
+						prevSessionId ? `loop: resumed from ${prevSessionId.slice(0, 8)}` : "loop: resumed",
+					).catch(() => {});
 					state.lastResetCommit = state.prevCommit;
 					persist(pi);
 					await refreshLoopStatus(ctx);
 					ctx.ui.notify(
-						`Loop ${loopName} resumed from ${target.sessionId} — ${target.pending} task(s) pending.`,
+						`Loop ${state.name} resumed from ${prevSessionId || "no earlier session"} — ${target.pending} task(s) pending.`,
 						"info",
 					);
 					triggerReset(ctx);
@@ -1329,9 +1340,13 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("A planning workshop is active — /ralphish approve or /ralphish reject first.", "warning");
 					return;
 				}
-				const commits = await listChainCommits(pi, ctx.cwd, ctx.sessionManager.getSessionId());
+				if (!sessionDir) {
+					ctx.ui.notify("No loop in this session — nothing to revert.", "warning");
+					return;
+				}
+				const commits = await listChainCommits(pi, ctx.cwd, path.basename(sessionDir));
 				if (commits.length === 0) {
-					ctx.ui.notify("No snapshot chain in this session — nothing to revert.", "warning");
+					ctx.ui.notify("No snapshot chain for this loop — nothing to revert.", "warning");
 					return;
 				}
 
@@ -1389,7 +1404,7 @@ export default function (pi: ExtensionAPI) {
 					"  /ralphish plan [topic]   arm a planning workshop (kickoff is prefilled; press Enter to start)\n" +
 					"  /ralphish approve        sign off the plan and start the loop\n" +
 					"  /ralphish reject         cancel planning, back to normal chat\n" +
-					"  /ralphish resume [id]    resume an earlier loop (picker, most recent first)\n" +
+					"  /ralphish resume [name]  resume an earlier loop (picker, most recent first)\n" +
 					"  /ralphish revert [sha]   one-way revert to an event snapshot (picker; re-arms affected tasks)\n" +
 					"  /ralphish abort          abort a running loop",
 				"warning",
