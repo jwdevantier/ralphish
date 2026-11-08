@@ -3,6 +3,18 @@
 Status: design agreed 2026-09-03; **implemented** (same day; `/ralphish revert`
 followed). Checklists below are complete.
 
+> **Subsequent change — loop-keyed chains (2026-09-07).** The chain ref is now
+> `refs/ralphish/<loop-name>` instead of `refs/ralphish/<session-id>`:
+> the loop name is the `.ralphish/` dir id (claimed at `/ralphish plan`), so
+> a loop has **one continuous chain across resumes** — resume adopts the
+> existing chain head (`git rev-parse`) and appends to it, instead of starting
+> a fresh chain and stitching the lineage through resume-root commits. The
+> lineage-walk in `/ralphish revert` (parsing `loop resumed (from …)` roots)
+> was removed along with it; everything else in this doc — the event table,
+> the alternate-index plumbing, the revert mechanics, the evaluator
+> evidence — is unchanged. Full rationale:
+> [`RALPH-SESSION-NAME-STORAGE.md`](RALPH-SESSION-NAME-STORAGE.md).
+
 ## How the present system works
 
 Ralphish keeps a private git chain per session, entirely with plumbing:

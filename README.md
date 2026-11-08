@@ -25,7 +25,7 @@ derivable by anyone with `ls`, surviving compaction/crash with nothing to get
 out of sync. `goal_update` transitions are atomic `fs.rename`s.
 
 ```
-./.ralphish/<session-id>/PLAN/
+./.ralphish/<loop-name>/PLAN/
   goal.md           over-arching goal (prose; frozen at approve)
   context.md        project summary / non-functional requirements (prose)
   taskNN.md         a pending task (free-form markdown body)
@@ -33,6 +33,9 @@ out of sync. `goal_update` transitions are atomic `fs.rename`s.
   taskNN.fail.md     …after goal_update(fail)
   taskNN.skip.md     …after goal_update(skip)
   log.md            append-only audit trail (extension-maintained)
+
+./.ralphish/<loop-name>/
+  session-id        the pi session that is / last was running the loop
 ```
 
 `.ralphish/` is kept out of git via `.git/info/exclude` (added by the
@@ -62,7 +65,7 @@ LLM's stem is preserved on rename (`task1.md` → `task1.done.md`).
                          Enter to open it), discuss, then draft PLAN/
 /ralphish approve        freeze the plan; start the loop (boundary reset)
 /ralphish reject         cancel planning; back to normal chat
-/ralphish resume [id]    resume an earlier loop (picker, most recent first)
+/ralphish resume [name]  resume an earlier loop (picker, most recent first)
 /ralphish revert [sha]   one-way revert to an event snapshot (picker; re-arms
                          affected tasks, drops later chain commits)
 /ralphish abort          abort a running loop ("error out permanently")
@@ -81,9 +84,14 @@ filename suffix verbatim.
 
 ## Loop names & the status line
 
-Every loop gets a docker-style name — `hungry-einstein` — allocated at
-`approve` (unique across `./.ralphish/`), kept in
-`.ralphish/<session-id>/name`, and inherited across resumes. While a loop
+Every loop gets a docker-style name — `hungry-einstein` — and the name *is*
+the folder: `./.ralphish/<loop-name>/`. The name is claimed at `/ralphish
+plan`: a candidate is generated and `mkdir`'d, so two loops can never share a
+directory even if two pi processes plan at the same time (on a collision a
+new name is generated and retried). `approve` no longer allocates anything —
+the loop just starts in the dir the workshop claimed. The `session-id` file
+in the dir records which pi session is (or last was) running the loop, and is
+rewritten whenever it is resumed elsewhere. While a loop
 runs, the pi footer shows live progress via `ctx.ui.setStatus`:
 
     ⟳ hungry-einstein · 3/7 · Fix the linker
@@ -91,9 +99,9 @@ runs, the pi footer shows live progress via `ctx.ui.setStatus`:
 (current task number / total tasks / current task title). The line updates on
 every `goal_update` transition and survives a pi restart. On completion it
 becomes `✓ hungry-einstein · 7/7 complete`; `/ralphish abort` frees the
-footer. The name also leads the resume-picker labels, so loops are
-recognizable at a glance instead of by session-id fragments. Names are purely
-cosmetic — agents never rely on them.
+footer. The name also leads the resume-picker labels and the resume
+argument, so loops are recognizable at a glance instead of by session-id
+fragments. Names are purely cosmetic — agents never rely on them.
 
 ## Planning discipline (context is precious)
 
@@ -125,30 +133,39 @@ Ralph loop is supposed to protect you from.
 
 ## Resuming an earlier loop
 
-`/ralphish resume [session-id]` continues a loop whose plan lives in an
-earlier session's `./.ralphish/<id>/PLAN/` — after a crash, a killed terminal,
-or an abort. It lists every plan that still has pending tasks, most recent
-activity first, and copies the chosen plan into the current session's
-`.ralphish/<current-id>/PLAN/`, then starts the loop exactly like `approve`
-(boundary reset to the goal card, fresh snapshot chain). The loop keeps its
-name.
+`/ralphish resume [loop-name]` continues a loop whose plan lives in
+`./.ralphish/<loop-name>/PLAN/` — after a crash, a killed terminal, or an
+abort. It lists every loop that still has pending tasks, most recent
+activity first, and **re-points the current session at the loop's dir**:
+nothing is copied, nothing is archived, and the `session-id` file is updated
+so the loop's home always records its current runner. The loop then starts
+exactly like `approve` (boundary reset to the goal card), and the snapshot
+chain is *adopted*, not started fresh: the loop keeps its one continuous
+`refs/ralphish/<loop-name>` history across resumes, and the new session
+appends to the existing chain head.
 
 - No argument in the TUI/RPC: a picker —
-  `hungry-einstein · 1/2 pending · 2025-11-04 09:12 · Fix the build · 11111111`.
-  With an argument the session-id is used directly (the only form in
-  print/JSON mode). Tab-completion offers ids with name + progress.
-- The source is left in place as an archive but marked `ARCHIVED` — hidden
-  from future resumes — and both `log.md`s record the fork. Plans with zero
-  pending tasks (finished loops) are never listed.
-- Resuming requires the current session to have no plan of its own (a fresh
-  `/new` session is the common case); the current session's own aborted plan
-can be resumed in place (no copy, no archive).
+  `hungry-einstein · 1/2 pending · 2025-11-04 09:12 · Fix the build`.
+  With an argument the loop name is used directly (the only form in
+  print/JSON mode); a unique prefix is accepted. Tab-completion offers names
+  with progress.
+- Loops with zero pending tasks (finished loops) are never listed. Legacy
+  `ARCHIVED` markers from the pre-loop-name layout are still honored
+  (hidden).
+- A session may run one loop at a time; re-pointing it from one loop to
+  another is fine (the previous loop is simply left where it is, still
+  resumable). If two live sessions resume the same loop at once they race —
+  the picker labels a recently-active loop `(active elsewhere?)` as a hint.
+- Abandoned drafts (a loop with pending tasks that was simply never
+  resumed) stay listed indefinitely — the dir *is* the loop, so there is
+  nothing to clean up. `/ralphish reject` removes the claimed dir if the
+  workshop never drafted anything.
 
 ## Off-limits
 
-- **planning**: `./.ralphish/<session-id>/` is fully writable (the LLM drafts the
+- **planning**: `./.ralphish/<loop-name>/` is fully writable (the LLM drafts the
   plan files).
-- **running** (after approve): the **whole** `./.ralphish/<session-id>/` is
+- **running** (after approve): the **whole** `./.ralphish/<loop-name>/` is
   off-limits to the LLM's **mutating** tools — `write`, `edit`, and `bash`
   referencing the dir. `read`/`ls`/`grep`/`find` stay allowed so the agent can
   inspect the plan after a reset. Only `goal_update` (an extension-internal
@@ -157,16 +174,17 @@ can be resumed in place (no copy, no archive).
 ## Layout (internal)
 
 ```
-./.ralphish/<session-id>/
+./.ralphish/<loop-name>/
   PLAN/            the plan (see above)
   index            alternate git index for snapshot commits
-  name             docker-style loop name, set at loop start (see above)
-  ARCHIVED         marker: this plan was resumed into another session
+  session-id       the pi session that is / last was running the loop
 ```
 
-One commit per **major event** is written to `refs/ralphish/<session-id>`
+One commit per **major event** is written to `refs/ralphish/<loop-name>`
 using a separate git index, so the user's `HEAD`, branch, and staging area
-are never touched. The chain is used to produce evidence diffs for the
+are never touched. One chain per loop, continuous across resumes (a resume
+adopts the existing chain head instead of starting a new one). The chain is
+used to produce evidence diffs for the
 emergency evaluator, and doubles as a human-readable timeline of the loop
 (full design: [`RALPHISH-DESIGN-COMMIT-REVAMP.md`](RALPHISH-DESIGN-COMMIT-REVAMP.md)).
 
@@ -189,9 +207,10 @@ via `log.md` vs the commit date), and the chain ref itself moves back — later
 commits are dropped from the log for good (no undo). A `revert:` marker
 commit lands on top so the timeline records it. If pending tasks remain the
 loop re-enters immediately at the first one (boundary reset); otherwise it
-stays idle. Guards: idle only (`/ralphish abort` first) and requires a chain
-in this session (predecessor chains are reachable through resume roots, so a
-resumed loop can revert into its own history). Untracked files that were
+stays idle. Guards: idle only (`/ralphish abort` first), and the session
+must be attached to a loop that has a snapshot chain. Because the chain is
+one continuous per loop, a resumed loop can revert through its entire
+history, across resumes. Untracked files that were
 never committed are left alone; anything the chain committed after the
 target is deleted.
 
@@ -275,9 +294,9 @@ Runtime peers: `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
 
 ## Status
 
-Compiles clean (`tsc --noEmit`); the resume flow, loop naming, footer status,
-goal_update completion, and the event-based snapshot chain are covered by
-`test/resume.test.ts` (mock ExtensionAPI); `/ralphish revert` — picker, one-way
-rewind, full-tree restore, task re-arm — is covered by `test/revert.test.ts`,
-which runs against a **real git repository**. Not yet exercised end-to-end
-inside a live pi session.
+Compiles clean (`tsc --noEmit`); the loop-name claim at plan, resume
+re-pointing, footer status, goal_update completion, and the event-based
+snapshot chain are covered by `test/resume.test.ts` (mock ExtensionAPI);
+`/ralphish revert` — picker, one-way rewind, full-tree restore, task re-arm —
+is covered by `test/revert.test.ts`, which runs against a **real git
+repository**. Not yet exercised end-to-end inside a live pi session.
