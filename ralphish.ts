@@ -84,7 +84,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { convertToLlm, isToolCallEventType, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
-import type { Model, UserMessage } from "@earendil-works/pi-ai";
+import type { Model, ProviderHeaders, UserMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -780,6 +780,20 @@ export default function (pi: ExtensionAPI) {
 	const triggerReset = (ctx: ExtensionContext): void => {
 		ctx.compact({
 			customInstructions: RESET_INSTRUCTIONS,
+			// pi fires `session_compact` while the manual compaction is still in
+			// progress: its AbortController is set until just after the event, and
+			// prompt() rejects new prompts during compaction. So the manual reset
+			// owns its continuation here, in onComplete, where compaction is fully
+			// done. (The automatic emergency reset has no onComplete hook and still
+			// continues from session_compact.)
+			onComplete: (result) => {
+				if (state.mode !== "running") return;
+				const details = result.details as { ralph?: boolean; emergency?: boolean } | undefined;
+				state.autoCompactions = 0;
+				state.lastResetCommit = state.prevCommit;
+				sendContinuation(details?.emergency ? RALPH_EMERGENCY_CONTINUE : RALPH_RESET_CONTINUE);
+				persist(pi);
+			},
 			onError: async (error) => {
 				if (error.message.toLowerCase().includes("nothing to compact")) {
 					// Session too small to reset — hand the goal card over as a
@@ -941,15 +955,28 @@ export default function (pi: ExtensionAPI) {
 		const details = event.compactionEntry?.details as { ralph?: boolean; emergency?: boolean } | undefined;
 
 		if (state.mode === "running" && event.fromExtension && details?.ralph) {
-			// A Ralph reset (boundary or emergency) just completed. Reset the
-			// compaction counter and own the continuation.
+			// A Ralph reset just completed. Reset the compaction counter for every
+			// reset, but only an automatic (threshold) emergency reset continues
+			// from here: manual resets (approve / finished task → triggerReset) are
+			// continued by ctx.compact()'s onComplete, because this event fires too
+			// early — pi still rejects prompts while the manual compaction is live.
 			state.autoCompactions = 0;
 			state.lastResetCommit = state.prevCommit;
-			sendContinuation(details.emergency ? RALPH_EMERGENCY_CONTINUE : RALPH_RESET_CONTINUE);
+			if (event.reason !== "manual") {
+				sendContinuation(details.emergency ? RALPH_EMERGENCY_CONTINUE : RALPH_RESET_CONTINUE);
+			}
 		} else if (state.mode === "running" && (event.reason === "manual" || event.reason === "threshold")) {
 			// Ordinary compaction mid-loop: integrated auto-continue nudge.
-			if (event.reason === "threshold") state.autoCompactions += 1;
-			sendContinuation(RALPH_MIDTASK_CONTINUE);
+			if (event.reason === "threshold") {
+				state.autoCompactions += 1;
+				sendContinuation(RALPH_MIDTASK_CONTINUE);
+			} else {
+				// A user-invoked /compact has no onComplete hook. This event fires
+				// while the manual compaction AbortController is still set, so
+				// prompt() would reject the nudge; wait one macrotask for pi to
+				// clear it, then nudge.
+				setTimeout(() => sendContinuation(RALPH_MIDTASK_CONTINUE), 0);
+			}
 		}
 		// Not running: completely inert — no continuation, no counter changes.
 
@@ -1500,7 +1527,7 @@ async function reconcileForEmergencyReset(
 	// authenticated and avoids a second provider lookup.
 	const model = ctx.model as Model<any> | undefined;
 	if (!model) return fallback();
-	let auth: { ok: boolean; apiKey?: string; headers?: Record<string, string>; env?: Record<string, string>; error?: string };
+	let auth: { ok: boolean; apiKey?: string; headers?: ProviderHeaders; env?: Record<string, string>; error?: string };
 	try {
 		auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 	} catch {

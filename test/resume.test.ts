@@ -511,6 +511,51 @@ async function main() {
 	await command!.handler("abort", ctx);
 	assert.equal(lastState().mode, "idle");
 
+	// --- 10. manual reset continues from ctx.compact onComplete, not session_compact --
+	// pi 1.x rejects new prompts while a *manual* compaction is in progress, and
+	// the session_compact event fires before the controller clears. So the reset
+	// continuation must come from ctx.compact()'s onComplete; sending it from
+	// session_compact silently fails and the loop stops (planning → first task,
+	// finished task → next task).
+	const compactCalls: Array<{ onComplete?: (r: { details?: unknown }) => void }> = [];
+	const ctxC = {
+		cwd,
+		mode: "print",
+		hasUI: false,
+		ui,
+		sessionManager: {
+			getSessionId: () => "55555555-eeee-4eee-8eee-555555555555",
+			getEntries: () => [],
+			getBranch: () => [],
+		},
+		compact: (options: { onComplete?: (r: { details?: unknown }) => void }) => {
+			compactCalls.push(options);
+		},
+	} as never;
+	await command!.handler("resume " + loop2, ctxC);
+	assert.equal(lastState().mode, "running");
+	assert.equal(compactCalls.length, 1, "resume fires exactly one manual reset");
+	const resetOptions = compactCalls[0]!;
+	assert.ok(resetOptions.onComplete, "the manual reset exposes onComplete for its continuation");
+
+	// a manual ralph reset must be inert in session_compact: pi is still compacting
+	const sentBeforeManual = sentMessages.length;
+	await afterCompact(
+		{ reason: "manual", willRetry: false, fromExtension: true, compactionEntry: { details: { ralph: true } } },
+		ctxC,
+	);
+	assert.equal(sentMessages.length, sentBeforeManual, "manual reset does not continue from session_compact");
+	assert.equal(
+		(lastState() as { autoCompactions: number }).autoCompactions,
+		0,
+		"manual reset still zeroes the compaction counter",
+	);
+
+	// onComplete runs after the compaction controller clears and owns the nudge
+	resetOptions.onComplete!({ details: { ralph: true } });
+	assert.equal(sentMessages.length, sentBeforeManual + 1, "reset continuation sent from onComplete");
+	assert.match(sentMessages.at(-1)!, /Ralph reset complete/, "onComplete sends the reset continuation");
+
 	console.log("ALL LOOP-NAME-STORAGE / RESUME / STATUS / SNAPSHOT-EVENT TESTS PASSED");
 }
 
