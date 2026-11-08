@@ -2,9 +2,6 @@
  * ralphish — a goal-driven "Ralph loop" with a human-sign-off workshop
  * and a built-in, loop-scoped auto-continue.
  *
- * Design doc: ../dsv4p-session-mgmt.md §5  (original sketch: ../training-wheels.md)
- * Redesign notes: ../UPDATE-RALPHISH-PLAN.md
- *
  * The loop is a *context invariant*, not a state machine: once the plan exists,
  * every turn injects the goal card and every goal transition resets the
  * context. So Ctrl-C → ask a question → "continue" just works.
@@ -59,7 +56,7 @@
  * snapshot chain (refs/ralphish/<loop-name> — one continuous chain per loop,
  * adopted across resumes) records one commit per major
  * event (task transitions, compactions, loop lifecycle) without touching the
- * user's index, HEAD, or branch (see RALPHISH-DESIGN-COMMIT-REVAMP.md).
+ * user's index, HEAD, or branch (see "The private snapshot chain" in README).
  *
  * STANDALONE AUTO-CONTINUE: this extension brings its own post-compaction
  * continuation, active ONLY while a loop is running (state.mode === "running"):
@@ -69,10 +66,10 @@
  *   not running + any compaction              → nothing
  *
  * If a global auto-continue extension is also installed, it will double-fire
- * during a loop; either uninstall it or add the §5.8 guard
+ * during a loop; either uninstall it or add the guard from the README
  * (`if (event.fromExtension && details?.ralph) return;`) to its handler.
  *
- * EMERGENCY RESET (doc §5.6 tier 2): after MAX_AUTO_COMPACTIONS ordinary
+ * EMERGENCY RESET (tier 2): after MAX_AUTO_COMPACTIONS ordinary
  * threshold compactions without a goal transition, the next threshold
  * compaction runs an LLM evaluation over the conversation + the snapshot diff
  * since the last reset, reconciles the plan from that evidence by *renaming*
@@ -111,7 +108,7 @@ interface State {
 
 const STATE_ENTRY = "ralphish-state";
 const RESET_INSTRUCTIONS = "ralph-reset";
-const MAX_AUTO_COMPACTIONS = 3; // "permit N regular compactions" — doc §5.6
+const MAX_AUTO_COMPACTIONS = 3; // ordinary threshold compactions permitted per task
 const MAX_EVAL_DIFF_BYTES = 12_000; // cap the diff fed to the evaluator
 
 // Task filename grammar. Status IS the suffix; sort numerically.
@@ -198,7 +195,7 @@ function indexPath(): string {
 }
 
 // ---------------------------------------------------------------------------
-// Persistence (custom entries, excluded from LLM context — doc §4.2)
+// Persistence (custom entries, excluded from LLM context)
 // ---------------------------------------------------------------------------
 
 function persist(pi: ExtensionAPI): void {
@@ -537,7 +534,7 @@ async function evaluatorMarks(markDone: number[], markFail: number[], reason: st
 // ---------------------------------------------------------------------------
 // Git snapshot chain — one commit per major event on
 // refs/ralphish/<loop-name>: one continuous chain per loop, adopted across
-// resumes. Event table and rationale: RALPHISH-DESIGN-COMMIT-REVAMP.md.
+// resumes. Event table and rationale: README ("The private snapshot chain").
 // ---------------------------------------------------------------------------
 
 async function gitExecCwd(pi: ExtensionAPI, cwd: string, args: string[]): Promise<string> {
@@ -578,7 +575,7 @@ async function chainHead(pi: ExtensionAPI, ctx: ExtensionContext, loopName: stri
 
 // ---------------------------------------------------------------------------
 // /ralphish revert — one-way rewind of the loop to an event snapshot.
-// Design: RALPHISH-DESIGN-COMMIT-REVAMP.md ("revert" section).
+// Design: README ("/ralphish revert — one-way rewind").
 // ---------------------------------------------------------------------------
 
 interface ChainCommit {
@@ -894,7 +891,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// --- the Ralph reset: custom compaction (doc §5.6) --------------------------
+	// --- the Ralph reset: custom compaction -------------------------------------
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (event.customInstructions === RESET_INSTRUCTIONS) {
@@ -911,7 +908,7 @@ export default function (pi: ExtensionAPI) {
 			};
 		}
 
-		// Event-based snapshots (RALPHISH-DESIGN-COMMIT-REVAMP.md): mid-task
+		// Event-based snapshots: mid-task
 		// compactions are chapter marks — revert points, fresh evidence for the
 		// evaluator below, explicit flail markers. Our own ralph resets carry
 		// customInstructions and never reach this branch (the preceding
@@ -927,7 +924,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		// Emergency tier (doc §5.6): N automatic compactions without a goal
+		// Emergency tier: N automatic compactions without a goal
 		// transition is the "prove you're not stuck" signal. Only automatic
 		// (threshold) compactions count; manual /compact is never hijacked.
 		if (
@@ -992,7 +989,7 @@ export default function (pi: ExtensionAPI) {
 		triggerReset(ctx);
 	});
 
-	// --- the one tool (doc §5.5) -------------------------------------------------
+	// --- the one tool ------------------------------------------------------------
 
 	const goalUpdateParams = Type.Object({
 		status: StringEnum(["done", "fail", "skip"] as const),
@@ -1456,7 +1453,7 @@ function latestUserEntryId(ctx: ExtensionContext): string {
 }
 
 // ---------------------------------------------------------------------------
-// Emergency-reset reconciliation (doc §5.6 tier 2)
+// Emergency-reset reconciliation (tier 2)
 // ---------------------------------------------------------------------------
 
 /** Minimal, tolerant JSON extractor: first {...} block in `text`. */
