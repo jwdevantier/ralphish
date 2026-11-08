@@ -1086,7 +1086,10 @@ export default function (pi: ExtensionAPI) {
 				const items = candidates
 					.filter((c) => c.loopName.startsWith(parts[1] ?? ""))
 					.map((c) => ({
-						value: c.loopName,
+						// `value` replaces the whole argument string, not just the
+						// last word — keep the subcommand so Enter/Esc+Enter yields a
+						// runnable `/ralphish resume <name>`.
+						value: `resume ${c.loopName}`,
 						label: c.loopName,
 						description: `${c.pending}/${c.total} pending · ${c.goalTitle.slice(0, 50)}`,
 					}));
@@ -1098,7 +1101,7 @@ export default function (pi: ExtensionAPI) {
 				const items = candidates
 					.filter((c) => c.sha.startsWith((parts[1] ?? "").toLowerCase()))
 					.map((c) => ({
-						value: c.sha,
+						value: `revert ${c.sha}`,
 						label: `${eventIcon(c.message)} ${c.message.slice(0, 60)} (${c.sha8})`,
 						description: c.date.replace("T", " ").slice(0, 16),
 					}));
