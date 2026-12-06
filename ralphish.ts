@@ -194,6 +194,22 @@ function indexPath(): string {
 	return path.join(sessionDir, "index");
 }
 
+/**
+ * Put GIT_INDEX_FILE back after a snapshot or revert used the alternate
+ * index. An unset variable must end up unset: Node turns an assigned
+ * `undefined` into the literal string "undefined", so restoring by
+ * assignment left GIT_INDEX_FILE="undefined" in this process for the rest
+ * of the session. Every child inherited it, so the agent's shell, and the
+ * git commits it made itself, wrote a stray `./undefined` index instead of
+ * the repository's own; that index then lagged behind the commits, and the
+ * next plain commit made from it dropped their work. The leaked literal is
+ * treated as unset as well, so one snapshot cleans up after an older load.
+ */
+function restoreGitIndex(prev: string | undefined): void {
+	if (prev === undefined || prev === "undefined") delete process.env.GIT_INDEX_FILE;
+	else process.env.GIT_INDEX_FILE = prev;
+}
+
 // ---------------------------------------------------------------------------
 // Persistence (custom entries, excluded from LLM context)
 // ---------------------------------------------------------------------------
@@ -562,7 +578,7 @@ async function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, message: string
 		await gitExec(pi, ctx, ["update-ref", ref, commit]);
 		state.prevCommit = commit;
 	} finally {
-		process.env.GIT_INDEX_FILE = prevIndex;
+		restoreGitIndex(prevIndex);
 	}
 }
 
@@ -695,7 +711,7 @@ async function performRevert(
 			restored = restorePaths.length;
 		}
 	} finally {
-		process.env.GIT_INDEX_FILE = prevIndex;
+		restoreGitIndex(prevIndex);
 	}
 
 	// --- 2. re-arm tasks transitioned after the target ---

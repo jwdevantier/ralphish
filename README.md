@@ -161,6 +161,11 @@ the alternate index `.ralphish/<loop-name>/index`. They do not modify `HEAD`,
 the current branch, or the staging area. Because `.ralphish/` is excluded,
 snapshots contain code but not the plan.
 
+`GIT_INDEX_FILE` names that alternate index only while those git calls run
+and is removed again afterwards, so nothing else in the session, including
+the agent's shell and the commits it makes itself, inherits an alternate
+index. A value that was set before is put back unchanged.
+
 Commits record major events rather than turns:
 
 | event                                   | commit message                              |
@@ -301,6 +306,7 @@ npm install
 npx tsc --noEmit                                     # type-check
 node --experimental-strip-types test/resume.test.ts  # resume/plan/status/chain (mock git)
 node --experimental-strip-types test/revert.test.ts  # revert (real git repo)
+node --experimental-strip-types test/index.test.ts   # GIT_INDEX_FILE around snapshots (real git repo)
 ```
 
 Runtime peers are `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
@@ -312,5 +318,8 @@ and `typebox`. The emergency evaluator uses `complete` from
 `ralphish.ts` passes `tsc --noEmit`. `test/resume.test.ts` covers loop-name
 claims, resume attachment, footer status, `goal_update` completion, and event
 snapshots using a mock ExtensionAPI. `test/revert.test.ts` covers the picker,
-rewind, tree restoration, and task re-arming in a real git repository. The
-extension has not yet been exercised end-to-end in a live pi session.
+rewind, tree restoration, and task re-arming in a real git repository.
+`test/index.test.ts` covers the alternate index: it is unset again after
+every snapshot, and a commit the agent makes between snapshots lands in the
+repository's own index. The extension has not yet been exercised end-to-end
+in a live pi session.
